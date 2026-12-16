@@ -710,6 +710,7 @@ class SpeculativeRunner:
                 typed_text = ""
                 sent = False
                 final_action = action
+                sub_actions = [action]
                 if action.result == "ok" and step.need_text and action.type in ("click", "press_key"):
                     try:
                         text = self.planner.write_text(step.text_intent or step.instruction, task, context_summary=step.instruction)
@@ -721,14 +722,19 @@ class SpeculativeRunner:
                         t_action = self.executor.type_text(text, step, plan, before_for_verify)
                         self.timings["action_ms"] += int(t_action.latency_ms or 0)
                         final_action = t_action
+                        sub_actions.append(t_action)
                         if t_action.result == "ok" and step.action_hint in ("type_and_enter", "type_and_send", "send"):
                             time.sleep(max(0.0, float(self.cfg.get("verify.text_send_pause_s", 0.2) or 0.2)))
                             s_action = self.executor.press_key("return", step, plan, before_for_verify)
                             self.timings["action_ms"] += int(s_action.latency_ms or 0)
                             final_action = s_action
-                            sent = s_action.result == "ok"
-                shown_actions = [action] + ([final_action] if final_action is not action else [])
-                self._emit("action", step=steps_used, retry=retry, action=final_action, actions=shown_actions)
+                            sub_actions.append(s_action)
+                            # only real messaging sends go through the send-text-visible rule; type_and_enter
+                            # is a form/URL/dialog submit -> verify by generic state change / noul instead
+                            sent = s_action.result == "ok" and step.action_hint in ("type_and_send", "send")
+                self._emit("action", step=steps_used, retry=retry, action=final_action, actions=sub_actions)
+                if len(sub_actions) > 1 and self.trace is not None:
+                    self.trace.save_json(prefix + "_action_chain.json", [a.to_dict() for a in sub_actions])
                 self.trace.save_json(prefix + "_action.json", action.to_dict())
                 if final_action is not action:
                     self.trace.save_json(prefix + "_action_final.json", final_action.to_dict())
@@ -740,9 +746,10 @@ class SpeculativeRunner:
                 fast_after = bool(self.fast_strong_pass and final_action.type == "type_text")
                 after = self._observe("after", steps_used, prefix + "_after", fast=fast_after) if action.result == "ok" else None
                 t_ver = time.perf_counter()
+                verify_typed_text = typed_text if (sent or final_action.type == "type_text") else ""
                 verification = self.verifier.verify(
                     step=step, plan=plan, before=before_for_verify, after=after, action=final_action,
-                    candidate=cand, typed_text=typed_text, sent=sent,
+                    candidate=cand, typed_text=verify_typed_text, sent=sent,
                 )
                 # Speculative / predicted clicks: if noul was asked and strongly disagrees (e.g. rule says
                 # state_changed PASS while the model sees the same wrong screen), do not trust rule_first alone.

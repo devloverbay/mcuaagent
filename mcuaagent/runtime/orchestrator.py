@@ -832,7 +832,7 @@ class Orchestrator:
                                 s_action = self.executor.press_key("return", step, ctx.plan, before)
                                 step_actions.append(s_action)
                                 action = s_action
-                                sent = s_action.result == "ok"
+                                sent = s_action.result == "ok" and step.action_hint in ("type_and_send", "send")
                 self.timings.add("action", int((time.perf_counter() - t_act) * 1000), calls=max(1, len(step_actions)))
 
                 self.trace.save_json(prefix + "_action.json", {"primary": action.to_dict(), "actions": [a.to_dict() for a in step_actions]})
@@ -866,9 +866,10 @@ class Orchestrator:
                         self._trace_obs(prefix + "_after", after, prefix + "_after.png")
                         self.timings.add_obs(after)
                         self.timings.add_settle(after)
+                    v_typed = typed_text if (sent or action.type == "type_text") else ""
                     verification, next_meta, rule_done_after, next_prefetch_handle = self._post_action_verify_or_merge(
                         ctx=ctx, step=step, before=before, after=after, action=action, candidate=candidate,
-                        typed_text=typed_text, sent=sent, next_prefetch_reuse=kept_next_prefetch,
+                        typed_text=v_typed, sent=sent, next_prefetch_reuse=kept_next_prefetch,
                     )
                 else:
                     verification = VerificationResult(passed=False, reason=f"动作未成功执行: {action.error}")

@@ -202,7 +202,8 @@ class LLMPlanner:
             + draw_hint +
             "type_and_enter（点击输入框后输入文字并按回车提交，仅用于地址栏/搜索框/表单/日程标题等非消息场景，need_text=true）、"
             "type_and_send（点击输入框后输入文字并按回车发送聊天/邮件消息，need_text=true，会触发发送白名单安全检查）、"
-            "send（只按回车或点击发送，仅用于聊天/邮件发送）。不要把地址栏、搜索框、日历标题、备忘录正文标成 type_and_send/send。\n"
+            "send（只按回车或点击发送，仅用于聊天/邮件发送）。不要把地址栏、搜索框、日历标题、备忘录正文标成 type_and_send/send。"
+            "保存对话框/另存为：先点击文件名输入框（click, need_text=true）输入文件名，再单独一步点击「保存」按钮；不要用 type_and_enter 代替点击保存按钮。\n"
             "4) 可选 expect 用于客观校验：{\"type\":\"app\",\"value\":\"bundle id 或应用名\"}、{\"type\":\"window_title_contains\",\"value\":\"...\"}、"
             "{\"type\":\"text_visible\",\"value\":\"...\"}、{\"type\":\"ax_value_contains\",\"value\":\"...\"}；不确定就填 null。"
             "expect 会被当作硬性校验，菜单项/按钮文案不要凭猜测填写（例如菜单实际叫「关闭」就不要写「关闭窗口」）；只有用户任务里明确给出的文字、打开应用后的 app、或非常有把握的窗口标题才填，否则填 null。\n"
