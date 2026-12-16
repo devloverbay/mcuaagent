@@ -245,20 +245,44 @@ class DeepSeekDecisionClient:
         state: dict,
         done_instruction: str,
         rng: Any = None,
+        *,
+        context: Optional[dict] = None,
     ) -> Decision:
         t0 = time.perf_counter()
         self.last_cache_hit = False
         valid_ids = [c.id for c in candidates]
         state = state or {}
-        prompt = (
-            f"应用：{state.get('app', '未知')}；窗口：{state.get('window', '')}；第 {state.get('step', '?')} 步。\n"
-            f"当前子目标：{instruction}\n"
-            f"完成条件问题：{done_instruction}\n\n"
-            f"候选控件列表（choice 必须严格使用这里的 id，或 \"none\"）：\n{_candidate_lines(candidates)}\n\n"
-            "请结合截图和候选列表，只输出一个 JSON 对象：\n"
-            '{"choice":"某个候选id或none","confidence":0.0到1.0,"done":0.0到1.0,"reason":"简短原因"}\n'
-            "done 表示当前界面是否已经满足完成条件问题；如果仍有子目标明显未完成，done 应接近 0。"
-        )
+        ctx = context or {}
+        lines = [
+            f"应用：{state.get('app', '未知')}；窗口：{state.get('window', '')}；第 {state.get('step', '?')} 步。",
+        ]
+        if ctx.get("task"):
+            lines.append(f"用户任务：{ctx.get('task')}")
+        if ctx.get("goal"):
+            lines.append(f"任务目标：{ctx.get('goal')}")
+        steps = ctx.get("steps") or []
+        if steps:
+            lines.append("当前计划步骤：\n" + "\n".join(str(s) for s in steps[:12]))
+        history = ctx.get("history") or []
+        if history:
+            hlines = []
+            for h in history[-4:]:
+                hlines.append(
+                    f"- step={h.get('step')} {str(h.get('instruction', ''))[:60]} | 动作={h.get('action', '')} | "
+                    f"选择={h.get('choice', '')} | 通过={h.get('passed')} | {str(h.get('reason', ''))[:80]}"
+                )
+            lines.append("最近已执行步骤：\n" + "\n".join(hlines))
+        lines.extend([
+            f"当前子目标：{instruction}",
+            f"完成条件问题：{done_instruction}",
+            "",
+            f"候选控件列表（choice 必须严格使用这里的 id，或 \"none\"）：\n{_candidate_lines(candidates)}",
+            "",
+            "请结合截图和候选列表，只输出一个 JSON 对象：",
+            '{"choice":"某个候选id或none","confidence":0.0到1.0,"done":0.0到1.0,"reason":"简短原因"}',
+            "done 表示当前界面是否已经满足完成条件问题；如果仍有子目标明显未完成，done 应接近 0。",
+        ])
+        prompt = "\n".join(lines)
         messages = [
             {"role": "system", "content": "你是 MCUAAgent 的全 DeepSeek 决策器。只输出一个合法 JSON 对象，不要 Markdown 代码块。"},
             {"role": "user", "content": self._user_content(prompt, image_data_url)},

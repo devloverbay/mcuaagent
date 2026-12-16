@@ -217,11 +217,23 @@ class SpeculativeRunner:
         return new_plan
 
     def _sync_decide(self, obs: Observation, candidates: list[Candidate], marks, step: PlanStep, state: dict,
-                     plan: Plan, step_no: int, trace_prefix: str) -> Decision:
+                     plan: Plan, step_no: int, trace_prefix: str, *, task: str = "",
+                     history: Optional[list[dict]] = None) -> Decision:
         marks = marks if marks is not None else obs.screenshot
         url = data_url_from_pil(marks, max_side=self.image_max_side)
+        # every single sync fallback request still carries task + plan steps + recent real history + screenshot
+        ctx = {
+            "task": task,
+            "goal": getattr(plan, "goal", ""),
+            "steps": [f"{s.id}. [{s.action_hint}{', need_text' if s.need_text else ''}] {s.instruction}" for s in (plan.steps or [])],
+            "history": list(history or [])[-4:],
+        }
         t0 = time.perf_counter()
-        d = self.client.decide(url, candidates, step.instruction, state, plan.done_question(), rng=random.Random(step_no))
+        try:
+            d = self.client.decide(url, candidates, step.instruction, state, plan.done_question(),
+                                   rng=random.Random(step_no), context=ctx)
+        except TypeError:
+            d = self.client.decide(url, candidates, step.instruction, state, plan.done_question(), rng=random.Random(step_no))
         self.timings["decide_ms"] += int((time.perf_counter() - t0) * 1000)
         if self.trace is not None:
             self.trace.save_json(f"{trace_prefix}_decision.json", d.to_dict())
@@ -269,20 +281,21 @@ class SpeculativeRunner:
             self._note(f"  [spec] step#{cursor + 1} 预测失败（{miss_how}）→ 取消超前窗口，改用单次同步 DeepSeek 请求解决当前步骤；解决后再恢复下一步预测")
             if self.trace is not None:
                 self.trace.event("spec_sync_fallback", step_index=cursor, reason=str(miss_how)[:120])
-        d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix)
+        d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix, task=task, history=history)
         valid = {c.id: c for c in candidates}
         if d.error or d.choice not in valid:
             return None, d, "deepseek", need_restart_next
         return valid[d.choice], d, "deepseek", need_restart_next
 
     def _sync_choose(self, *, obs: Observation, candidates: list[Candidate], marks, step: PlanStep, step_no: int,
-                     plan: Plan, trace_prefix: str, cursor: int) -> tuple[Optional[Candidate], Optional[Decision]]:
+                     plan: Plan, trace_prefix: str, cursor: int, task: str = "",
+                     history: Optional[list[dict]] = None) -> tuple[Optional[Candidate], Optional[Decision]]:
         """Solve the current (problematic / retrying) step with a single synchronous DeepSeek request."""
         if self.engine is not None:
             self.engine.cancel_from(cursor)
         self._note(f"  [spec] step#{cursor + 1} 使用单 API 同步请求解决当前步骤（暂停下一步超前预测）")
         state = {"app": obs.app_bundle or obs.app_name, "window": obs.window.title if obs.window else "", "step": step_no}
-        d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix)
+        d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix, task=task, history=history)
         valid = {c.id: c for c in candidates}
         if d.error or d.choice not in valid:
             return None, d
@@ -414,7 +427,7 @@ class SpeculativeRunner:
                     # no speculative window launched until this step is verified successfully.
                     cand, dec = self._sync_choose(
                         obs=obs, candidates=candidates, marks=marks, step=step, step_no=steps_used,
-                        plan=plan, trace_prefix=prefix, cursor=cursor,
+                        plan=plan, trace_prefix=prefix, cursor=cursor, task=task, history=history,
                     )
                     source, need_restart_next = "deepseek_sync", True
                 else:
