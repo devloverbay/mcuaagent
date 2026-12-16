@@ -104,6 +104,19 @@ def test_is_high_risk_step():
     assert g.is_high_risk_step(None) is False
 
 
+def test_type_and_enter_is_not_treated_as_message_send():
+    # address bar / calendar title / search box: Enter submits, it is NOT a chat message send
+    g = SafetyGuard(make_cfg())  # allowed_contacts = []
+    obs = make_obs(title="Google Chrome", app="Google Chrome")
+    step = PlanStep(1, "在地址栏输入 google.com 并按回车", action_hint="type_and_enter", need_text=True,
+                    text_intent="google.com")
+    plan = Plan(goal="访问 google.com", steps=[step])
+    assert g.check_key("return", step, plan, obs).decision == "allow"
+    assert g.is_high_risk_step(step) is False
+    send_step = PlanStep(1, "给张三发消息", action_hint="type_and_send", need_text=True, text_intent="你好")
+    assert g.check_key("return", send_step, Plan(goal="发消息", steps=[send_step]), obs).decision == "block"
+
+
 def test_confirm_callback_only_active_in_ask_mode():
     calls = []
     cb = lambda sd: (calls.append(sd), True)[1]

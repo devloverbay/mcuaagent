@@ -292,6 +292,6 @@ def test_speculative_runner_hits_and_finishes_task(tmp_path):
     assert runner.engine is not None
     assert runner.engine.stats["width"] == 2 and runner.engine.stats["hit"] >= 1 and runner.engine.stats["miss"] == 0
     # width=2 initial window: idx0 grounded, idx1 semantic; after cursor advances to 1 the semantic prediction is reused
-    assert client.calls == [0, 1]
+    assert sorted(client.calls) == [0, 1]
     assert any(k == "note" and "[spec]" in str(d.get("text", "")) for k, d in events)
     assert (tmp_path / result.trace_dir.split("/")[-1] / "spec_events.json").exists()

@@ -135,7 +135,13 @@ class AgentController:
             cfg = self._load_cfg()
             mock = bool(cfg.get("decision.mock", False))
             llm_ok = bool(cfg.get("llm.base_url") and cfg.get("llm.model"))
-            mode = "MOCK 2B" if mock else f"2B @ {cfg.get('decision.url')}"
+            if mock:
+                mode = "MOCK 2B"
+            elif str(cfg.get("decision.api", "")).lower() == "deepseek":
+                spec_n = int(cfg.get("speculation.width", 3) or 3) if cfg.get("speculation.enabled") else 0
+                mode = f"DeepSeek 决策 @ {cfg.get('llm.base_url')}" + (f" · 超前推理窗口×{spec_n}" if spec_n else " · 同步")
+            else:
+                mode = f"2B @ {cfg.get('decision.url')}"
             llm = f"LLM {cfg.get('llm.model')} @ {cfg.get('llm.base_url')}" if llm_ok else "LLM 未配置（启发式单步 plan / 2B 弃权无兜底）"
             self.log(
                 f"\n══════ {'DRY-RUN' if dry_run else '任务'}：{task} ══════\n"

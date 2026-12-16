@@ -19,7 +19,7 @@ from ..models import Plan, PlanStep
 from .client_2b import _maybe_json
 
 ALLOWED_DONE_CHECKS = {"app", "window_title_contains", "text_visible", "ax_value_contains", "element_exists"}
-ALLOWED_ACTION_HINTS = {"click", "open_app", "type_and_send", "send"}
+ALLOWED_ACTION_HINTS = {"click", "open_app", "type_and_send", "type_and_enter", "send"}
 
 
 class LLMError(Exception):
@@ -192,8 +192,11 @@ class LLMPlanner:
             "把用户任务拆成 1..8 个顺序子目标。每一步的 instruction 是给一个「每步只能看当前屏幕、从候选控件中选一个」的 GUI 决策模型的指令：\n"
             "1) instruction 必须简短、动作导向、与当时屏幕直接对应（如「点击搜索框」「点击联系人张三」）；每一步只做一件事。\n"
             "2) 需要在该步输入文字时 need_text=true，并在 text_intent 描述要输入什么。\n"
-            "3) action_hint 取值：click（默认，点击某个控件）、open_app（打开/切到某应用，必须给 app_target=应用名或 bundle id）、"
-            "type_and_send（点击输入框后输入文字并按回车发送，need_text=true）、send（只按回车或点击发送）。\n"
+            "3) action_hint 取值：click（默认，点击某个控件；若 need_text=true 表示点击输入框后输入文字，不按回车）、"
+            "open_app（打开/切到某应用，必须给 app_target=应用名或 bundle id）、"
+            "type_and_enter（点击输入框后输入文字并按回车提交，仅用于地址栏/搜索框/表单/日程标题等非消息场景，need_text=true）、"
+            "type_and_send（点击输入框后输入文字并按回车发送聊天/邮件消息，need_text=true，会触发发送白名单安全检查）、"
+            "send（只按回车或点击发送，仅用于聊天/邮件发送）。不要把地址栏、搜索框、日历标题、备忘录正文标成 type_and_send/send。\n"
             "4) 可选 expect 用于客观校验：{\"type\":\"app\",\"value\":\"bundle id 或应用名\"}、{\"type\":\"window_title_contains\",\"value\":\"...\"}、"
             "{\"type\":\"text_visible\",\"value\":\"...\"}、{\"type\":\"ax_value_contains\",\"value\":\"...\"}；不确定就填 null。"
             "expect 会被当作硬性校验，菜单项/按钮文案不要凭猜测填写（例如菜单实际叫「关闭」就不要写「关闭窗口」）；只有用户任务里明确给出的文字、打开应用后的 app、或非常有把握的窗口标题才填，否则填 null。\n"

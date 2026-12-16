@@ -419,13 +419,14 @@ class SpeculativeRunner:
                         t_action = self.executor.type_text(text, step, plan, before_for_verify)
                         self.timings["action_ms"] += int(t_action.latency_ms or 0)
                         final_action = t_action
-                        if t_action.result == "ok" and step.action_hint in ("type_and_send", "send"):
+                        if t_action.result == "ok" and step.action_hint in ("type_and_enter", "type_and_send", "send"):
                             time.sleep(max(0.0, float(self.cfg.get("verify.text_send_pause_s", 0.2) or 0.2)))
                             s_action = self.executor.press_key("return", step, plan, before_for_verify)
                             self.timings["action_ms"] += int(s_action.latency_ms or 0)
                             final_action = s_action
                             sent = s_action.result == "ok"
-                self._emit("action", step=steps_used, retry=retry, action=final_action, actions=[action])
+                shown_actions = [action] + ([final_action] if final_action is not action else [])
+                self._emit("action", step=steps_used, retry=retry, action=final_action, actions=shown_actions)
                 self.trace.save_json(prefix + "_action.json", action.to_dict())
                 if final_action is not action:
                     self.trace.save_json(prefix + "_action_final.json", final_action.to_dict())

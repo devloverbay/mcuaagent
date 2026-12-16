@@ -140,7 +140,7 @@ class Orchestrator:
         skip the click and type directly."""
         if step is None or not getattr(step, "need_text", False):
             return False
-        if str(getattr(step, "action_hint", "") or "").lower() not in ("type_and_send", "send"):
+        if str(getattr(step, "action_hint", "") or "").lower() not in ("type_and_enter", "type_and_send", "send"):
             return False
         instr = str(getattr(step, "instruction", "") or "")
         return any(k in instr for k in ("已聚焦", "已经聚焦", "已获得焦点", "直接输入", "无需点击", "聚焦后", "已选中"))
@@ -813,7 +813,7 @@ class Orchestrator:
                             # `action` tracks the most recent sub-action: verification and trace
                             # `primary` refer to the last executed step of this iteration.
                             action = t_action
-                            if step.action_hint in ("type_and_send", "send") and t_action.result == "ok":
+                            if step.action_hint in ("type_and_enter", "type_and_send", "send") and t_action.result == "ok":
                                 time.sleep(max(0.0, self.text_send_pause_s))
                                 s_action = self.executor.press_key("return", step, ctx.plan, before)
                                 step_actions.append(s_action)
