@@ -1,0 +1,327 @@
+# MCUAAgent 默认配置（对应《方案 v0.3》与项目策划书 3.7 节）
+# 所有 ${VAR:-default} 可用环境变量或项目根目录 .env 覆盖，例如：
+#   MCUAAGENT_DECISION_URL=http://192.168.1.20:8000/v1/systemone
+
+decision:
+  # 决策模型接口形态：
+  #   decide = OmAI Decide API：POST {endpoint}/os/v1/chat/decisions（VLX-Decide-1.0-27B，当前部署）
+  #   legacy = 方案 v0.3 的 POST /v1/systemone（旧接口，仅作兼容保留）
+  api: "${MCUAAGENT_DECISION_API:-decide}"
+  url: "${MCUAAGENT_DECISION_URL:-https://api.om-agent.cn/os/v1/chat/decisions}"
+  model: "${MCUAAGENT_DECISION_MODEL:-VLX-Decide-1.0-27B}"
+  api_key: "${MCUAAGENT_DECISION_API_KEY:-}"
+  timeout_s: 30.0            # 公网 Decide API 实测一次约 2–2.5 s（截图 3490 input tokens）
+  connect_timeout_s: 5.0
+  retries: 2
+  retry_backoff_s: 0.6       # 5xx/429（如 Decide API「上传并发已满，请稍后重试」）重试前退避：0.6s × 第几次
+  # true = 不调用真实决策模型，用本地启发式 mock（仅用于联调 / 测试）
+  mock: false
+  # 若服务返回的 probability 未校准，可在此处除以温度；1.0 = 不处理
+  probability_temperature: 1.0
+  # marks 截图传给决策模型前的最长边（0 = 保持原分辨率；实测 2940px 与 1600px 的输入 token 相同）
+  # 本地 MPS 2B 对图像分辨率非常敏感（448px≈1.3s、768px≈3s、1600px+≈13s），本地部署建议设 640–768
+  image_max_side: "${MCUAAGENT_DECISION_IMAGE_MAX_SIDE:-0}"
+  # 动作后合并 Decide 请求（P0-2）：一次请求同时问 verify_prev(noul) + next_choice(choice) + done(noul)；
+  # 规则强 PASS 时只问 next_choice；校验失败丢弃 next_choice。false = 旧行为（校验 noul 与下一步 choice 分开请求）
+  merged_post_action: true
+  # 灰区/高风险一致性双问（同一 step 再调一次 Decide）：false=不为灰区发第 2 次请求（每步最多 1 次 VLX）；true=旧行为
+  gray_dual_question: false
+  # Decide 请求进程内 LRU 缓存（P0-5）：key = 图片 sha256 + 规范化 questions + model
+  cache:
+    enabled: true
+    ttl_s: 300
+    maxsize: 64
+  circuit:
+    failure_threshold: 3   # 30s 内连续失败次数 → 熔断
+    window_s: 30.0
+
+llm:
+  # OpenAI 兼容的 /chat/completions 服务；base_url 与 model 都非空即启用
+  # 当前使用 DeepSeek V4.1 Flash（模型 ID：deepseek-flash）
+  base_url: "${MCUAAGENT_LLM_BASE_URL:-https://api.deepseek.com/v1}"
+  api_key: "${MCUAAGENT_LLM_API_KEY:-}"
+  model: "${MCUAAGENT_LLM_MODEL:-deepseek-flash}"
+  timeout_s: 60.0
+  temperature: 0.1
+  max_tokens: 2000           # deepseek-flash 的推理 token 计入 completion 预算
+  reasoning_effort: "${MCUAAGENT_LLM_REASONING_EFFORT:-low}"   # low=开启思考（默认）；none=关闭思考更快；可选 minimal | low | medium | high | max；留空用服务端默认
+  max_retries: 2             # 超时 / 网络错误 / HTTP 429 / 5xx 的瞬时错误重试次数（每次退避 0.8s × 次数）
+  retry_backoff_s: 0.8
+  async_prefetch:
+    # 异步预取：本步子目标在 VLX 决策 / 执行 / 校验期间，后台线程并行调用 DeepSeek 预先算好：
+    #   pick       = VLX 弃权/低置信/网格未命中时的兜底选候选
+    #   replan     = 本步校验失败（重试耗尽）或 LLM.pick 认为要重规划时的替代方案
+    #   write_text = need_text 步要输入的文字（点击成功后立刻可用）
+    # 消费时校验计划版本 / 候选列表 / 结果有效性；未就绪、超时或无效才回退同步 LLM 调用。预取会多消耗少量 LLM token。
+    enabled: true
+    pick: true
+    replan: true
+    write_text: true
+    wait_s: 15.0             # 消费预取结果时最多等待秒数（预取已提前运行，通常等待 0 ms）
+    max_workers: 3           # 后台线程数（pick / replan / write_text 并行）
+  # 是否把截图发给 LLM（默认只发文本摘要）
+  send_screenshot: false
+  preserve_done_rule_on_replan: true   # 重规划（replan）时保留初始计划的 done_rule（防止模型把完成条件改弱导致假 SUCCESS）；false=允许 LLM 修改
+
+grid:
+  # 粗到细网格视觉定位（不依赖控件树）：AX/OCR 等视觉候选太少时直接走网格；2B 置信低 / 选 none 时先试网格再兜底 LLM。
+  # L1 整屏 8×8 粗网格 → L2 选中格外扩 25% 放大后再 8×8 子网格（置信低时 top-k beam）→ L3（可选）x/y 或 12×12 点阵精修。
+  enabled: true
+  only_clicks: true              # 只用矩阵（网格）定位点击：非 direct open_app 的步骤一律 L1→L2 网格定位（不让 VLX 从 AX/OCR/快捷键候选中选点击目标；失败只重规划，不退回候选点击）；false=旧行为
+  trigger_min_candidates: 8      # （only_clicks=false 时）视觉候选（不含 key_* 快捷键）少于此数 → 跳过控件树直接网格定位
+  on_low_confidence: false       # 2B 低置信/弃权时是否先尝试网格定位（true=旧行为，会再发 1 次 VLX 网格请求）；false=直接走 LLM 兜底（每步最多 1 次 VLX）
+  min_visible: 0.25              # 每级 noul「目标是否可见」的接受阈值（实测真目标 0.7–0.99、不存在目标 0.007–0.035；0.5 会误拒 0.49）
+  min_l1_prob: 0.08              # L1 选中格概率低于此值 → 判低置信失败（不进入 L2、不盲目点击；实测可靠定位 p≥0.28，错误猜测 p≈0.056）
+  min_score: 0.003               # 最终分支综合分 p1×p2×visible 低于此值 → 判低置信失败（不点击）
+  max_cells: 144                 # 单级最多候选格数（防止配置过大）
+  beam:
+    below_conf: 0.45             # L1 置信度低于此值时把 top-k 格子都送入 L2（beam）
+    width: 2                     # beam 宽度（top-1..k；可按需改 3）
+    min_rel_prob: 0.45           # 第 2..k 名进入 beam 的最低相对概率（≥ top1 概率 × 该比例）
+  l1:
+    grid: 8                      # 8×8=64 粗格（支持 6 / 7 / 8 / 9 / 10，或 "8x6"）
+    max_side: 1600               # 整屏缩到长边约 1600 再画网格（候选 bbox 以该图 norm1000 计）
+  l2:
+    enabled: true
+    grid: 8                      # 放大图上的子网格 8×8
+    pad_ratio: 0.25              # 选中格四周外扩 20–30% 余量
+    max_side: 1400               # crop 放大到长边约 1400（Lanczos）
+  l3:
+    enabled: false               # 可选：像素级精修（开启后每次多 1 次 Decide 请求；失败自动退回 L2 格子中心）
+    mode: "points"               # points = 12×12=144 编号点（region.point，一次 choice 拿点）；xy = 同一请求里 grid_x（列）+ grid_y（行）两个 1D choice
+    grid: 12                     # 12×12
+    pad_ratio: 1.0               # L3 crop = L2 小格四周各外扩 1 倍小格尺寸（即 3×3 小格范围）：保留目标上下文，12×12 候选覆盖整个 crop，也能纠正 L2 的小偏差
+    max_side: 1400
+
+execution:
+  # 输入文字前先 ⌘A 全选再粘贴（替换输入框里已有的残留文字；默认关，GUI 场景建议开）
+  select_all_before_type: "${MCUAAGENT_SELECT_ALL_BEFORE_TYPE:-0}"
+
+thresholds:
+  # 占位初值，M3 在验证集上标定后替换；见 docs/03-流程图.md F8
+  done: 0.70      # θ_done：2B done 判定完成
+  abstain: 0.50   # θ_abstain：p_none 弃权阈值
+  conf: 0.50      # τ_conf：2B 置信度下限
+  gray: 0.15      # δ_gray：置信度灰区宽度，触发一致性双问
+  verify: 0.60    # θ_verify：noul 步后验证阈值
+
+runtime:
+  max_steps: 15
+  max_retry: 2
+  max_fallback: 3
+  max_candidates: 20          # K：默认 20
+  hard_candidate_cap: 30      # 硬上限 30（仅 OCR / 兜底模式放宽）
+  ocr_candidate_cap: 30
+  n_sparse: 5                 # AX+DOM 可交互节点少于此值 → 启用 OCR
+  ax_max_nodes: 2000
+  ax_max_depth: 20
+  ax_call_timeout_ms: 300
+  ax_tree_timeout_ms: 800
+  ax_cache_ttl_ms: 150
+  ax_include_menu_bar: false    # 跳过 AXMenuBar 子树（菜单项不在窗口内、无 bbox，却可能占数百个节点）
+  history_for_llm: 4
+  observe_before_plan: true
+  retry_key_shortcuts: false      # 快捷键候选（key_*，如 ⌘W/⌘Q/↩）校验失败后是否重复按同一组合键；false=不盲重试（避免重复关窗/重复发送），直接走重规划
+  plan_shortcut_steps: true       # 计划步骤指令里明确写了快捷键（如「按 Cmd+L 快捷键聚焦地址栏」「按快捷键 Cmd+W 关闭」）→ 直接作为快捷键动作执行（仍过 SafetyGuard.check_shortcut），不交给网格/候选找控件
+  plan_direct_typing: true        # type_and_send/send 步骤说明输入框「已聚焦/直接输入」→ 跳过点击，直接输入文字并按回车
+
+
+candidates:
+  min_area_pt: 64             # 8×8 pt
+  same_source_iou: 0.6
+  cross_source_iou: 0.5
+  text_max_len: 64
+  source_prior:
+    ax: 0.10
+    dom: 0.10
+    key: 0.06        # 键盘快捷指令候选（key_*），不画在截图上
+    ocr: 0.03
+
+ocr:
+  enabled: true
+  languages: ["zh-Hans", "en-US"]
+  recognition_level: "accurate"   # accurate | fast
+  max_side: 1400                  # 先缩放再做 OCR，兼顾中文准确率与耗时
+  min_confidence: 0.25
+  max_lines: 120
+  rich_ax_text_min_len: 80        # AX 文本区 AXValue 已暴露 >= 80 字符时不再触发 OCR（如终端/编辑器）
+
+obs:
+  # window = 旧模式（只截前台 app 的主窗口；窗口内归一化）
+  # screen = 整屏模式（默认）：主屏整屏截图 + 屏幕坐标 norm1000 + 跨可见窗口 / Dock 的候选
+  mode: "${MCUAAGENT_OBS_MODE:-screen}"
+  # 受控显示器序号：1 = 主屏，2 = 第二块屏（与 `screencapture -D` 编号一致；显示器不存在时回退主屏）
+  display: "${MCUAAGENT_OBS_DISPLAY:-1}"
+  capture_timeout_s: 5.0
+  screen_max_apps: 5                 # 整屏模式下最多读取 AX 的可见 app 数（按窗口前后顺序）
+  screen_ax_per_app_nodes: 600       # 单个 app 的 AX 节点上限
+  screen_ax_total_timeout_ms: 1500   # 所有 app 的 AX 总时间预算（超出后只用已读取部分）
+  screen_ax_bg_timeout_ms: 300       # 后台 app（非受控屏最前台窗口所属 app）的 AX 单应用超时上限；0=不限制（旧行为，慢树后台 app 会每次吃掉 800ms）
+  screen_min_window_w: 120
+  screen_min_window_h: 80
+  screen_min_visible_ratio: 0.15     # 窗口可见面积低于该比例时跳过读取其 AX
+  include_dock: true                 # 把 Dock 图标（AXDockItem）也纳入候选
+  exclude_own_gui: true              # 排除 MCUAAgent 自己的 GUI 窗口（标题以 "MCUAAgent v" 开头）
+  parallel: true                     # P0-3：截图 capture 与 AX 树读取并行（总耗时 ≈ max(capture, AX) + OCR）；false=旧串行
+
+browser:
+  enabled: false                  # Chrome CDP 为可选增强（仅 window 模式使用），开启前请确保调试端口仅监听 127.0.0.1
+  cdp_url: "${MCUAAGENT_CDP_URL:-http://127.0.0.1:9222}"
+  timeout_s: 2.0
+
+verify:
+  mode: "rule_first"              # rule_first（默认）| strict_and
+  # P0-1 noul 策略：rule_first=规则 PASS 且为强证据（type_text_axvalue / open_app / send_text_visible / expect 的
+  #   app、window_title_contains、text_visible、ax_value_contains、element_exists）→ 跳过 noul；弱证据（state_changed）
+  #   或规则 UNKNOWN → 调 noul 作为第二意见；always=旧行为（规则 PASS 也总是问 noul）；rule_only=从不调 noul
+  noul_policy: "${MCUAAGENT_VERIFY_NOUL_POLICY:-rule_first}"
+  grid_click_requires_noul_agree: true   # 网格定位点击（source=grid）时，若规则 PASS 是弱证据且按策略问了 noul，noul 不认可则判失败（避免“点错标签页但 state_changed 算 PASS”）
+  fast_strong_pass: true          # P0-6：open_app / type_text 等强证据动作使用精简 settle/stable（下面两项）
+  settle_ms_strong: 80            # fast 观测的首次等待（ms）
+  stable_max_ms_strong: 0         # fast 观测不做稳定轮询（ms）
+  settle_ms: 220                  # 动作后首次等待
+  stable_poll_ms: 150             # 截图稳定轮询间隔
+  stable_max_ms: 500              # 稳定等待上限
+  stable_hash_hamming: 2          # aHash 汉明距离 ≤ 该值视为稳定
+  open_app_wait_s: 5.0            # 打开 app 后等待到前台的时长
+  text_wait_ms: 300               # 文本输入 / 粘贴后等待
+  pixel_diff_threshold: 0.015     # 局部像素变化比例阈值
+  pixel_diff_margin_norm: 25      # 局部区域外扩（norm1000）
+  image_analysis_width: 720       # 截图 diff 分析时缩放到该宽度
+  text_like_min_len: 2
+
+safety:
+  confirm_mode: "block"           # block（评测 / 无人值守）| ask（CLI --confirm 时交互确认）
+  max_text_len: 2000
+  max_send_per_contact_per_min: 1
+  send_rate_limit_s: 10.0
+  allowed_contacts: []            # 允许发送消息的联系人（窗口标题需包含其中之一）；可用 MCUAAGENT_ALLOWED_CONTACTS 覆盖
+  blocked_apps: []
+  # 命中候选文本 / 目标指令中的危险动作关键词 → confirm（非交互模式直接拦截）
+  dangerous_keywords:
+    - "支付"
+    - "付款"
+    - "转账"
+    - "确认付款"
+    - "立即支付"
+    - "购买"
+    - "立即购买"
+    - "提交订单"
+    - "下单"
+    - "删除"
+    - "清空"
+    - "抹掉"
+    - "格式化"
+    - "卸载"
+    - "安装"
+    - "关机"
+    - "重启"
+    - "退出登录"
+    - "注销账号"
+    - "修改密码"
+    - "重置密码"
+    - "恢复出厂"
+    - "发送文件"
+  send_keywords: ["发送", "Send", "send"]
+  sensitive_text_patterns: ["密码", "password", "验证码", "信用卡", "CVV"]
+  # 命中这些快捷键的候选 → confirm（非交互模式直接拦截，交互模式需确认）
+  dangerous_shortcuts: ["cmd+q", "cmd+delete", "cmd+option+escape"]
+
+shortcuts:
+  # 常用 macOS 快捷键 → 作为候选进入 2B 选择列表（候选 id 为 key_<rank>，不画 marks 徽章）
+  # keys 使用 mcuaagent.mac.input.parse_key 语法：cmd / shift / alt / ctrl + 键名（return/escape/tab/space/delete/字母/符号）
+  enabled: true
+  max_candidates: 10        # 每一步按与子目标的相关性最多放入多少个快捷键候选（与界面候选一起受 runtime.max_candidates 截断）
+  items:
+    - {keys: "cmd+a", name: "全选", desc: "全选当前文本、输入框内容或列表项", keywords: "全选 选择全部 select all"}
+    - {keys: "cmd+c", name: "复制", desc: "复制当前选中的文本或项目", keywords: "复制 copy"}
+    - {keys: "cmd+v", name: "粘贴", desc: "把剪贴板内容粘贴到当前输入位置", keywords: "粘贴 paste"}
+    - {keys: "cmd+x", name: "剪切", desc: "剪切当前选中的文本或项目", keywords: "剪切 cut"}
+    - {keys: "cmd+z", name: "撤销", desc: "撤销上一步操作", keywords: "撤销 撤回 undo"}
+    - {keys: "cmd+shift+z", name: "重做", desc: "重做刚才被撤销的操作", keywords: "重做 redo"}
+    - {keys: "cmd+s", name: "保存", desc: "保存当前文档 / 文件", keywords: "保存 存盘 save"}
+    - {keys: "cmd+f", name: "查找", desc: "在当前页面、文档或列表中查找 / 搜索", keywords: "查找 搜索 寻找 find search"}
+    - {keys: "cmd+n", name: "新建", desc: "新建窗口、文档、备忘录或标签页", keywords: "新建 创建 添加 new create"}
+    - {keys: "cmd+o", name: "打开", desc: "打开文件或所选项目", keywords: "打开 open"}
+    - {keys: "cmd+w", name: "关闭窗口", desc: "关闭当前窗口或标签页", keywords: "关闭 关掉 close"}
+    - {keys: "cmd+l", name: "聚焦地址栏", desc: "聚焦浏览器地址栏 / 搜索栏", keywords: "地址栏 网址 搜索栏 浏览器 address bar url"}
+    - {keys: "cmd+r", name: "刷新", desc: "刷新 / 重新加载当前页面", keywords: "刷新 重新加载 reload refresh"}
+    - {keys: "cmd+m", name: "最小化", desc: "把当前窗口最小化到程序坞", keywords: "最小化 minimize"}
+    - {keys: "cmd+h", name: "隐藏应用", desc: "隐藏当前应用的全部窗口", keywords: "隐藏 hide"}
+    - {keys: "cmd+tab", name: "切换应用", desc: "切换到下一个应用", keywords: "切换应用 切到 另一个应用 switch app"}
+    - {keys: "cmd+`", name: "切换窗口", desc: "切换到当前应用的下一个窗口", keywords: "切换窗口 下一个窗口 switch window"}
+    - {keys: "cmd+space", name: "聚焦搜索", desc: "打开 Spotlight 聚焦搜索", keywords: "聚焦 spotlight 搜索 search"}
+    - {keys: "cmd+,", name: "偏好设置", desc: "打开当前应用的设置 / 偏好设置", keywords: "设置 偏好设置 选项 settings preferences"}
+    - {keys: "return", name: "回车确认", desc: "确认 / 提交 / 打开选中的项目", keywords: "确认 回车 提交 发送 enter return confirm submit"}
+    - {keys: "escape", name: "取消 / 关闭弹窗", desc: "取消当前操作、关闭弹窗或退出菜单", keywords: "取消 关闭 退出弹窗 escape esc cancel"}
+    - {keys: "tab", name: "下一个焦点", desc: "把输入焦点移到下一个输入框 / 控件", keywords: "下一个 焦点 切换输入框 tab next field"}
+    - {keys: "shift+tab", name: "上一个焦点", desc: "把输入焦点移到上一个输入框 / 控件", keywords: "上一个 焦点 切换输入框 tab previous"}
+    - {keys: "delete", name: "删除", desc: "删除选中的文本、字符或项目", keywords: "删除 退格 delete backspace remove"}
+    - {keys: "cmd+q", name: "退出应用", desc: "退出当前应用（可能弹出保存确认）", keywords: "退出 关闭应用 quit"}
+
+apps:
+  # 常用 app 的别名 → bundle id / 正式名称；用于 LLM 规划（app_target）、打开 app 与规则校验（expect app）
+  # 名称同时收录中文名与英文名；bundle id 用 osascript -e 'id of application "<name>"' 核对过。
+  aliases:
+    微信: {bundle: "com.tencent.xinWeChat", name: "WeChat"}
+    WeChat: {bundle: "com.tencent.xinWeChat", name: "WeChat"}
+    访达: {bundle: "com.apple.finder", name: "Finder"}
+    Finder: {bundle: "com.apple.finder", name: "Finder"}
+    Safari: {bundle: "com.apple.Safari", name: "Safari"}
+    Safari浏览器: {bundle: "com.apple.Safari", name: "Safari"}
+    备忘录: {bundle: "com.apple.Notes", name: "Notes"}
+    Notes: {bundle: "com.apple.Notes", name: "Notes"}
+    日历: {bundle: "com.apple.iCal", name: "Calendar"}
+    Calendar: {bundle: "com.apple.iCal", name: "Calendar"}
+    iCal: {bundle: "com.apple.iCal", name: "Calendar"}
+    提醒事项: {bundle: "com.apple.reminders", name: "Reminders"}
+    Reminders: {bundle: "com.apple.reminders", name: "Reminders"}
+    计算器: {bundle: "com.apple.calculator", name: "Calculator"}
+    Calculator: {bundle: "com.apple.calculator", name: "Calculator"}
+    系统设置: {bundle: "com.apple.systempreferences", name: "System Settings"}
+    系统偏好设置: {bundle: "com.apple.systempreferences", name: "System Settings"}
+    System Settings: {bundle: "com.apple.systempreferences", name: "System Settings"}
+    Chrome: {bundle: "com.google.Chrome", name: "Google Chrome"}
+    "Google Chrome": {bundle: "com.google.Chrome", name: "Google Chrome"}
+    谷歌浏览器: {bundle: "com.google.Chrome", name: "Google Chrome"}
+    终端: {bundle: "com.apple.Terminal", name: "Terminal"}
+    Terminal: {bundle: "com.apple.Terminal", name: "Terminal"}
+    文本编辑: {bundle: "com.apple.TextEdit", name: "TextEdit"}
+    TextEdit: {bundle: "com.apple.TextEdit", name: "TextEdit"}
+    邮件: {bundle: "com.apple.mail", name: "Mail"}
+    Mail: {bundle: "com.apple.mail", name: "Mail"}
+    地图: {bundle: "com.apple.Maps", name: "Maps"}
+    Maps: {bundle: "com.apple.Maps", name: "Maps"}
+    照片: {bundle: "com.apple.Photos", name: "Photos"}
+    Photos: {bundle: "com.apple.Photos", name: "Photos"}
+    音乐: {bundle: "com.apple.Music", name: "Music"}
+    Music: {bundle: "com.apple.Music", name: "Music"}
+    信息: {bundle: "com.apple.MobileSMS", name: "Messages"}
+    Messages: {bundle: "com.apple.MobileSMS", name: "Messages"}
+    FaceTime: {bundle: "com.apple.FaceTime", name: "FaceTime"}
+    预览: {bundle: "com.apple.Preview", name: "Preview"}
+    Preview: {bundle: "com.apple.Preview", name: "Preview"}
+    活动监视器: {bundle: "com.apple.ActivityMonitor", name: "Activity Monitor"}
+    "Activity Monitor": {bundle: "com.apple.ActivityMonitor", name: "Activity Monitor"}
+    时钟: {bundle: "com.apple.clock", name: "Clock"}
+    Clock: {bundle: "com.apple.clock", name: "Clock"}
+    无边记: {bundle: "com.apple.freeform", name: "Freeform"}
+    Freeform: {bundle: "com.apple.freeform", name: "Freeform"}
+    Keynote: {bundle: "com.apple.Keynote", name: "Keynote"}
+    天气: {bundle: "com.apple.weather", name: "Weather"}
+    Weather: {bundle: "com.apple.weather", name: "Weather"}
+    便笺: {bundle: "com.apple.Stickies", name: "Stickies"}
+    Stickies: {bundle: "com.apple.Stickies", name: "Stickies"}
+
+gui:
+  # MCUAAgent 主窗口放在哪块屏：
+  #   other = 优先放在与受控屏幕不同的显示器（受控屏幕=1 时即放在第二块屏，运行时保持显示不隐藏；
+  #           只有一块屏时回退到同一块屏，运行时自动隐藏）
+  #   也可写 1 / 2 指定显示器序号（与受控屏幕相同的屏上运行时仍会自动隐藏）
+  display: "${MCUAAGENT_GUI_DISPLAY:-other}"
+  # 与受控屏幕在同一块屏时，开始任务（含 Dry-run）前隐藏主窗口并让出焦点
+  hide_on_same_display: true
+
+logging:
+  runs_dir: "runs"
+  keep_screenshots: true

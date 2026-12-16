@@ -1,0 +1,41 @@
+# AutoDL / CUDA 上的 VLX-Decide-1.0-2B（legacy /v1/systemone）+ 速度优先配置
+# 用法：
+#   .venv/bin/mcuaagent run "任务" -c configs/local_cuda_2b.yaml --dry-run
+#   .venv/bin/mcuaagent run "任务" -c configs/local_cuda_2b.yaml
+#   .venv/bin/mcuaagent gui -c configs/local_cuda_2b.yaml
+# 说明：不用依赖 shell 环境变量；切换前可先 `mcuaagent doctor -c configs/local_cuda_2b.yaml` 看 2B 端点。
+_base: default.yaml
+
+decision:
+  api: legacy
+  # 不要把个人公网隧道地址写进仓库：在本地 .env 设置 MCUAAGENT_LOCAL_URL=<你的 CUDA 2B /v1/systemone 地址>
+  url: "${MCUAAGENT_LOCAL_URL:-http://127.0.0.1:8000/v1/systemone}"
+  model: VLX-Decide-1.0-2B
+  api_key: ""
+  # CUDA 2B 对 768px 图：choice+done 约 0.5s，回放一致性 5/6；整屏 2940px 约 1.2–1.5s
+  image_max_side: 768
+  timeout_s: 30.0
+  retries: 2
+  retry_backoff_s: 0.6
+  merged_post_action: true
+  cache:
+    enabled: true
+    ttl_s: 300
+    maxsize: 64
+
+grid:
+  # 走 AX/OCR/快捷键候选 + 768px marks 图；网格模式对本地 2B 的 bbox 协议未适配且多两次模型调用
+  enabled: false
+  only_clicks: false
+
+llm:
+  # 规划阶段关闭思考可把 1.3–2.6s 压到 0.6–1.0s；复杂任务如拆步质量下降可改回 low
+  reasoning_effort: none
+
+verify:
+  # 规则强证据跳过 noul；弱证据由动作后 merged Decide 一并校验
+  noul_policy: rule_first
+
+execution:
+  # 输入前 ⌘A 全选，避免上次任务/已有内容残留在输入框里导致追加（日历"快速日程"输入框实测会残留）
+  select_all_before_type: true

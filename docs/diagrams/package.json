@@ -1,0 +1,14 @@
+{
+  "name": "vlx-mcuaagent-diagrams",
+  "private": true,
+  "version": "0.3.0",
+  "description": "Render Mermaid diagrams from docs/0x-*.md into SVG/PNG + index.html",
+  "type": "module",
+  "scripts": {
+    "render": "node render.mjs"
+  },
+  "dependencies": {
+    "mermaid": "^12.4.1",
+    "puppeteer-core": "^26.2.0"
+  }
+}

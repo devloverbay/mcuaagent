@@ -1,0 +1,185 @@
+"""Low-level input primitives: CGEvent mouse / keyboard, scroll, drag, clipboard."""
+from __future__ import annotations
+
+import time
+from typing import Optional
+
+import AppKit
+import Quartz
+
+# macOS virtual keycodes (US layout)
+KEYCODES: dict[str, int] = {
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+    "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+    "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
+    "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
+    "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "delete": 51, "escape": 53,
+    "forward_delete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+    "left": 123, "right": 124, "down": 125, "up": 126,
+}
+KEY_ALIASES = {
+    "enter": "return", "esc": "escape", "backspace": "delete", "del": "delete",
+    "spacebar": "space", "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+}
+MODIFIER_FLAGS = {
+    "cmd": Quartz.kCGEventFlagMaskCommand,
+    "command": Quartz.kCGEventFlagMaskCommand,
+    "shift": Quartz.kCGEventFlagMaskShift,
+    "alt": Quartz.kCGEventFlagMaskAlternate,
+    "option": Quartz.kCGEventFlagMaskAlternate,
+    "opt": Quartz.kCGEventFlagMaskAlternate,
+    "ctrl": Quartz.kCGEventFlagMaskControl,
+    "control": Quartz.kCGEventFlagMaskControl,
+}
+
+
+class InputError(Exception):
+    pass
+
+
+def _post(event) -> None:
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+
+def parse_key(combo: str) -> tuple[int, int]:
+    """'cmd+v' / 'return' / 'shift+tab' -> (keycode, flags)."""
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    if not parts:
+        raise InputError("空按键")
+    key = parts[-1]
+    key = KEY_ALIASES.get(key, key)
+    flags = 0
+    for m in parts[:-1]:
+        if m not in MODIFIER_FLAGS:
+            raise InputError(f"不支持的修饰键: {m}")
+        flags |= MODIFIER_FLAGS[m]
+    if key not in KEYCODES:
+        raise InputError(f"不支持的按键: {key}")
+    return KEYCODES[key], flags
+
+
+def mouse_move(x: float, y: float, settle: float = 0.025) -> None:
+    ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (float(x), float(y)), Quartz.kCGMouseButtonLeft)
+    _post(ev)
+    if settle > 0:
+        time.sleep(settle)
+
+
+def mouse_click(x: float, y: float, button: str = "left", clicks: int = 1, interval: float = 0.07) -> None:
+    """Post a real mouse click at global CG points (top-left origin)."""
+    if button == "right":
+        down_t, up_t, btn = Quartz.kCGEventRightMouseDown, Quartz.kCGEventRightMouseUp, Quartz.kCGMouseButtonRight
+    else:
+        down_t, up_t, btn = Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp, Quartz.kCGMouseButtonLeft
+    mouse_move(x, y, settle=0.03)
+    clicks = max(1, int(clicks))
+    for i in range(1, clicks + 1):
+        down = Quartz.CGEventCreateMouseEvent(None, down_t, (float(x), float(y)), btn)
+        Quartz.CGEventSetIntegerValueField(down, Quartz.kCGMouseEventClickState, i)
+        _post(down)
+        time.sleep(0.025)
+        up = Quartz.CGEventCreateMouseEvent(None, up_t, (float(x), float(y)), btn)
+        Quartz.CGEventSetIntegerValueField(up, Quartz.kCGMouseEventClickState, i)
+        _post(up)
+        if i < clicks:
+            time.sleep(interval)
+
+
+def mouse_drag(x1: float, y1: float, x2: float, y2: float, duration: float = 0.35, steps: int = 14) -> None:
+    mouse_move(x1, y1, settle=0.03)
+    down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (float(x1), float(y1)), Quartz.kCGMouseButtonLeft)
+    _post(down)
+    time.sleep(0.03)
+    for i in range(1, steps + 1):
+        t = i / steps
+        x = x1 + (x2 - x1) * t
+        y = y1 + (y2 - y1) * t
+        ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, (float(x), float(y)), Quartz.kCGMouseButtonLeft)
+        _post(ev)
+        time.sleep(max(0.005, duration / steps))
+    time.sleep(0.03)
+    up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (float(x2), float(y2)), Quartz.kCGMouseButtonLeft)
+    _post(up)
+
+
+def scroll(dy: int, dx: int = 0, unit: str = "line") -> None:
+    u = Quartz.kCGScrollEventUnitPixel if unit == "pixel" else Quartz.kCGScrollEventUnitLine
+    ev = Quartz.CGEventCreateScrollWheelEvent(None, u, 2, int(dy), int(dx))
+    _post(ev)
+
+
+def press_key(combo: str, hold_s: float = 0.03) -> None:
+    keycode, flags = parse_key(combo)
+    down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
+    if flags:
+        Quartz.CGEventSetFlags(down, flags)
+    _post(down)
+    time.sleep(hold_s)
+    up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
+    if flags:
+        Quartz.CGEventSetFlags(up, flags)
+    _post(up)
+
+
+def type_unicode(text: str, chunk_size: int = 16, settle: float = 0.01) -> None:
+    """ASCII / fallback unicode typing via CGEventKeyboardSetUnicodeString. Chinese should use clipboard."""
+    if not text:
+        return
+    for i in range(0, len(text), chunk_size):
+        chunk = text[i : i + chunk_size]
+        for is_down in (True, False):
+            ev = Quartz.CGEventCreateKeyboardEvent(None, 0, is_down)
+            try:
+                Quartz.CGEventKeyboardSetUnicodeString(ev, len(chunk), chunk)
+            except Exception as e:
+                raise InputError(f"CGEventKeyboardSetUnicodeString 失败: {e}") from e
+            _post(ev)
+        time.sleep(settle)
+
+
+class Clipboard:
+    """NSPasteboard helper; saves / restores the previous string content."""
+
+    def _pb(self):
+        return AppKit.NSPasteboard.generalPasteboard()
+
+    def get_text(self) -> Optional[str]:
+        try:
+            pb = self._pb()
+            v = pb.stringForType_(AppKit.NSPasteboardTypeString)
+            return str(v) if v is not None else None
+        except Exception:
+            return None
+
+    def set_text(self, text: str) -> None:
+        pb = self._pb()
+        pb.clearContents()
+        ok = pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
+        if not ok:
+            raise InputError("写入剪贴板失败")
+
+    def snapshot(self) -> dict:
+        return {"text": self.get_text()}
+
+    def restore(self, snap: dict) -> None:
+        try:
+            pb = self._pb()
+            pb.clearContents()
+            text = snap.get("text")
+            if text is not None:
+                pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
+        except Exception:
+            pass
+
+    def paste(self, text: str, wait_s: float = 0.3) -> dict:
+        """Write text, send Cmd+V, wait, restore previous clipboard. Returns the snapshot taken."""
+        snap = self.snapshot()
+        try:
+            self.set_text(text)
+            time.sleep(0.06)
+            press_key("cmd+v")
+            time.sleep(max(0.05, wait_s))
+        finally:
+            self.restore(snap)
+        return snap
