@@ -118,7 +118,7 @@ class SafetyGuard:
     def check_choice(self, candidate: Candidate, step: Optional[PlanStep], plan: Optional[Plan], obs: Optional[Observation]) -> SafetyDecision:
         text = (candidate.text or "").strip()
         norm = normalize_text(text)
-        if getattr(candidate, "source", "") in ("grid", "vision"):
+        if getattr(candidate, "source", "") in ("grid", "vision", "draw"):
             # A grid/vision point has no label (it is a pixel coordinate found on the screenshot), so its text is
             # neutral. Judge the risk from the subgoal instead: send-type steps go through the whitelist,
             # dangerous keywords in the instruction require confirmation — otherwise a point click bypasses safety.

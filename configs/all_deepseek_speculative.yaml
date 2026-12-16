@@ -58,6 +58,18 @@ llm:
 execution:
   select_all_before_type: true
 
+draw:
+  # 真实自由绘制：DeepSeek 输出 JSON strokes + canvas_norm，本地用 CGEvent 沿笔画拖动鼠标
+  enabled: true
+  smooth: true
+  duration_s: 0.0        # 0=自动（按 speed 或笔画长度）
+  speed: 0               # >0: 笔画速度 px/s
+  frequency: 60
+  stroke_pause_s: 0.06
+  max_tokens: 3000
+  default_canvas_norm: [80, 160, 920, 920]
+  pixel_diff_threshold: 0.002
+
 vision:
   # AX/OCR 候选缺失目标（如 Notes 工具栏图标没有 bbox/中文 OCR 乱码）时：干净截图直接视觉定位坐标
   enabled: true

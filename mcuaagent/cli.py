@@ -452,6 +452,65 @@ def cmd_scroll(args) -> int:
     return 1
 
 
+def cmd_draw(args) -> int:
+    import json as _json
+    from .decision.deepseek_client import DeepSeekDecisionClient
+    from .exec.executor import ActionExecutor
+    from .mac.capture import data_url_from_pil
+    from .obs.observer import Observer
+    from .safety.guard import SafetyGuard
+
+    cfg = _load(args)
+    if not args.deepseek and not getattr(args, "json_path", None):
+        _print("✗ 需要 --deepseek \"画什么\" 或 --json <绘图 JSON 文件>")
+        return 2
+    try:
+        obs = Observer(cfg).observe("draw")
+    except Exception as e:
+        _print(f"✗ 观测当前屏幕失败：{e}")
+        return 1
+    strokes = None
+    canvas = list(args.canvas) if getattr(args, "canvas", None) else None
+    if args.deepseek:
+        client = DeepSeekDecisionClient(cfg)
+        try:
+            url = data_url_from_pil(obs.screenshot, max_side=int(cfg.get("vision.image_max_side", 1024) or 1024))
+            plan = client.plan_drawing(url, args.deepseek, {"app": obs.app_bundle or obs.app_name,
+                                                            "window": obs.window.title if obs.window else ""},
+                                       context={"task": args.deepseek})
+        finally:
+            client.close()
+        if not plan.get("ok"):
+            _print(f"✗ DeepSeek 绘图规划失败：{plan.get('error')}")
+            return 1
+        strokes = plan.get("strokes") or []
+        canvas = canvas or plan.get("canvas_norm") or list(cfg.get("draw.default_canvas_norm", [80, 160, 920, 900]))
+        _print(f"✓ DeepSeek 生成 strokes={plan.get('count')} points={plan.get('total_points')} canvas_norm={canvas}（{plan.get('latency_ms')}ms）")
+    else:
+        try:
+            data = _json.loads(open(args.json_path, encoding="utf-8").read())
+        except Exception as e:
+            _print(f"✗ 读取 JSON 失败：{e}")
+            return 2
+        if isinstance(data, list):
+            strokes = data
+        elif isinstance(data, dict):
+            strokes = data.get("strokes") or []
+            canvas = canvas or data.get("canvas_norm") or data.get("canvas")
+        else:
+            _print("✗ JSON 必须是 strokes 数组或 {\"canvas_norm\":[...],\"strokes\":[...]}")
+            return 2
+    if canvas is None:
+        canvas = list(cfg.get("draw.default_canvas_norm", [80, 160, 920, 900]))
+    executor = ActionExecutor(cfg, SafetyGuard(cfg))
+    action = executor.draw_strokes(strokes or [], obs, canvas, duration_s=args.duration, speed=args.speed)
+    if action.result == "ok":
+        _print(f"✓ 绘制完成：{action.text or ''}（{action.latency_ms}ms）")
+        return 0
+    _print(f"✗ 绘制失败：{action.error or action.result}")
+    return 1
+
+
 def cmd_apps(args) -> int:
     cfg = _load(args)
     _print("[配置的 app 别名]")
@@ -540,6 +599,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runs-dir", default=None, help="trace 输出根目录（默认 runs/）")
     p.add_argument("--verbose", "-v", action="store_true")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("draw", help="在当前屏幕画布上用鼠标拖拽绘制（DeepSeek JSON strokes 或本地 JSON 文件）")
+    add_config(p)
+    p.add_argument("--deepseek", default=None, help="让 DeepSeek 看当前截图生成绘图 JSON（值为绘图指令，如「画一只简笔画小熊猫」）")
+    p.add_argument("--json", dest="json_path", default=None, help="读取绘图 JSON 文件（{\"canvas_norm\":[x0,y0,x1,y1],\"strokes\":[...]} 或 strokes 数组）")
+    p.add_argument("--canvas", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                   help="覆盖画布区域（整屏 norm1000；x0 y0 左上，x1 y1 右下）")
+    p.add_argument("--duration", type=float, default=None, help="单笔固定时长秒（覆盖 draw.duration_s）")
+    p.add_argument("--speed", type=float, default=None, help="笔画速度 px/s（覆盖 draw.speed）")
+    p.set_defaults(func=cmd_draw)
 
     p = sub.add_parser("scroll", help="直接执行一次滑动/滚轮（可设置持续时间与速度）")
     add_config(p)

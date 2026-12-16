@@ -453,6 +453,88 @@ class SpeculativeRunner:
                 steps_used += 1
                 prefix = f"step_{steps_used:03d}_try{retry}"
 
+                # ---- freehand drawing step: DeepSeek outputs JSON strokes (canvas_norm + points), executor drags mouse
+                if str(step.action_hint or "").lower() == "draw":
+                    obs_before = next_obs or (obs0 if steps_used == 1 else None) or self._observe("before", steps_used, prefix + "_before")
+                    next_obs = None
+                    if obs_before is None or getattr(obs_before, "screenshot", None) is None:
+                        return self._finish(result, "FAILED", detail="观测失败", reason="绘图前无法获取当前屏幕截图", attribution="OBS_ERROR", steps_used=steps_used - 1)
+                    state = {"app": obs_before.app_bundle or obs_before.app_name,
+                             "window": obs_before.window.title if obs_before.window else "", "step": steps_used}
+                    t_draw = time.perf_counter()
+                    if callable(getattr(self.client, "plan_drawing", None)):
+                        img_url = data_url_from_pil(obs_before.screenshot, max_side=self.vision_image_max_side)
+                        draw_plan = self.client.plan_drawing(img_url, step.instruction, state,
+                                                             context={"task": task, "goal": getattr(plan, "goal", "")})
+                    else:
+                        draw_plan = {"ok": False, "error": "当前决策客户端不支持 plan_drawing（需要 DeepSeek 多模态）"}
+                    self.timings["decide_ms"] += int((time.perf_counter() - t_draw) * 1000)
+                    self.trace.save_json(prefix + "_draw_plan.json", draw_plan)
+                    if not isinstance(draw_plan, dict) or not draw_plan.get("ok"):
+                        why = str((draw_plan or {}).get("error") or "plan_drawing 失败")[:160]
+                        self._note(f"  [draw] 绘图 JSON 生成失败：{why}")
+                        retry += 1
+                        force_restart = True
+                        self._rollback_speculation(cursor + 1, f"绘图规划失败: {why[:60]}")
+                        if retry > self.max_retry:
+                            new_plan = self._replan(plan, task, obs_before, history, f"步骤「{step.instruction}」绘图规划失败：{why}")
+                            if new_plan is None:
+                                return self._finish(result, "FAILED", detail="绘图规划失败", reason=why, attribution="PLAN_WRONG",
+                                                    steps_used=steps_used)
+                            plan, retry, next_obs, force_restart = new_plan, 0, None, True
+                        else:
+                            next_obs = None
+                        continue
+                    canvas = draw_plan.get("canvas_norm") or self.cfg.get("draw.default_canvas_norm", [80, 160, 920, 900])
+                    self._note(f"  [draw] DeepSeek 生成绘图 JSON：strokes={draw_plan.get('count')} points={draw_plan.get('total_points')} "
+                               f"canvas_norm={canvas}（{draw_plan.get('latency_ms', '?')}ms）")
+                    action = self.executor.draw_strokes(
+                        draw_plan.get("strokes") or [], obs_before, canvas, step=step, plan=plan,
+                        duration_s=step.draw_duration_s, speed=step.draw_speed,
+                    )
+                    self.timings["action_ms"] += int(action.latency_ms or 0)
+                    self._emit("action", step=steps_used, retry=retry, action=action, actions=[action])
+                    self.trace.save_json(prefix + "_action.json", action.to_dict())
+                    after = self._observe("after", steps_used, prefix + "_after") if action.result == "ok" else None
+                    verification = self.verifier.verify(step=step, plan=plan, before=obs_before, after=after, action=action,
+                                                        candidate=None, typed_text="", sent=False)
+                    self._emit("verify", step=steps_used, retry=retry, verification=verification)
+                    self.trace.save_json(prefix + "_verification.json", verification.to_dict())
+                    if not verification.passed:
+                        retry += 1
+                        force_restart = True
+                        self._rollback_speculation(cursor + 1, f"绘图校验失败: {(verification.reason or '')[:80]}")
+                        if retry > self.max_retry:
+                            new_plan = self._replan(plan, task, after or obs_before, history,
+                                                    f"步骤「{step.instruction}」绘图校验失败：{verification.reason}")
+                            if new_plan is None:
+                                return self._finish(result, "FAILED", detail="绘图校验未通过", reason=verification.reason,
+                                                    attribution="EXEC_FAIL", steps_used=steps_used)
+                            plan, retry, next_obs, force_restart = new_plan, 0, None, True
+                        else:
+                            next_obs = None
+                        continue
+                    history.append(_hist(step, action="draw", choice=str(action.text or "")[:80], passed=True,
+                                         rule=verification.rule.status, reason=verification.reason, source="plan_draw"))
+                    retry = 0
+                    if cursor >= len(plan.steps) - 1 and plan.done_rule and after is not None and self._judge_rule_done(plan, after, steps_used):
+                        return self._finish(result, "SUCCESS", detail="任务完成（动作后规则校验满足 done_rule）",
+                                            reason="rule_done satisfied after action", steps_used=steps_used, done_source="rule")
+                    plan.advance()
+                    next_obs = after
+                    if self.engine is not None:
+                        self.engine.cancel_from(int(plan.cursor))
+                        ncursor = int(plan.cursor)
+                        if ncursor < len(plan.steps):
+                            ns = plan.steps[ncursor]
+                            ncan = self.builder.build(after, ns.instruction) if after is not None and after.screenshot is not None else []
+                            nm = render_marks(after.screenshot, ncan) if after is not None and after.screenshot is not None else None
+                            nurl = data_url_from_pil(nm, max_side=self.image_max_side) if nm is not None else ""
+                            self.engine.ensure(task=task, plan=plan, history=history[-self.history_for_llm:], obs_summary=summarize_obs(after),
+                                               cursor=ncursor, candidates=ncan, image_data_url=nurl, force_restart=True)
+                            force_restart = False
+                    continue
+
                 # ---- direct scroll/swipe step: no decision model needed; duration/speed from step or config `scroll.*`
                 if str(step.action_hint or "").lower() == "scroll":
                     obs_before = next_obs or (obs0 if steps_used == 1 else None) or self._observe("before", steps_used, prefix + "_before")

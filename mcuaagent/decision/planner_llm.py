@@ -19,7 +19,7 @@ from ..models import Plan, PlanStep
 from .client_2b import _maybe_json
 
 ALLOWED_DONE_CHECKS = {"app", "window_title_contains", "text_visible", "ax_value_contains", "element_exists"}
-ALLOWED_ACTION_HINTS = {"click", "open_app", "scroll", "type_and_send", "type_and_enter", "send"}
+ALLOWED_ACTION_HINTS = {"click", "open_app", "scroll", "draw", "type_and_send", "type_and_enter", "send"}
 
 
 class LLMError(Exception):
@@ -187,6 +187,9 @@ class LLMPlanner:
         return "\n".join(by_bundle.values()) or "（无）"
 
     def _system_plan(self) -> str:
+        draw_enabled = bool(self.cfg.get("draw.enabled", False)) if hasattr(self.cfg, "get") else False
+        draw_hint = ("draw（在画布/绘图区域画画：instruction 直接描述要画什么，例如「在备忘录画布上画一只简笔画小熊猫」；"
+                     "需要先有画笔/标记工具步骤则单独列一步；不要把它拆成 click/scroll 步骤）、") if draw_enabled else ""
         return (
             "你是 macOS 桌面自动化助手的任务规划器。你只输出 JSON，不执行任何操作。\n"
             "把用户任务拆成 1..8 个顺序子目标。每一步的 instruction 是给一个「每步只能看当前屏幕、从候选控件中选一个」的 GUI 决策模型的指令：\n"
@@ -196,6 +199,7 @@ class LLMPlanner:
             "open_app（打开/切到某应用，必须给 app_target=应用名或 bundle id）、"
             "scroll（滚动/滑动页面或列表：给 scroll_dy 和可选 scroll_dx，负 dy=向下滚动、正 dy=向上滚动；"
             "可选 scroll_duration_s（秒）、scroll_speed（单位/秒，>0 时总距离=速度×时间）、scroll_unit=line|pixel；不填则用配置默认值）、"
+            + draw_hint +
             "type_and_enter（点击输入框后输入文字并按回车提交，仅用于地址栏/搜索框/表单/日程标题等非消息场景，need_text=true）、"
             "type_and_send（点击输入框后输入文字并按回车发送聊天/邮件消息，need_text=true，会触发发送白名单安全检查）、"
             "send（只按回车或点击发送，仅用于聊天/邮件发送）。不要把地址栏、搜索框、日历标题、备忘录正文标成 type_and_send/send。\n"
@@ -274,6 +278,14 @@ class LLMPlanner:
 
                 scroll_dy = scroll_dx = scroll_dur = scroll_spd = None
                 scroll_unit = None
+                draw_dur = draw_spd = None
+                if hint == "draw":
+                    draw_dur = _opt_f("draw_duration_s")
+                    draw_spd = _opt_f("draw_speed")
+                    if draw_dur is not None:
+                        draw_dur = max(0.0, draw_dur)
+                    if draw_spd is not None:
+                        draw_spd = max(0.0, draw_spd)
                 if hint == "scroll":
                     scroll_dy = _opt_f("scroll_dy")
                     scroll_dx = _opt_f("scroll_dx")
@@ -299,6 +311,7 @@ class LLMPlanner:
                         scroll_dy=scroll_dy, scroll_dx=scroll_dx,
                         scroll_duration_s=scroll_dur, scroll_speed=scroll_spd,
                         scroll_unit=scroll_unit,
+                        draw_duration_s=draw_dur, draw_speed=draw_spd,
                     )
                 )
         if not steps:

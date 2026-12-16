@@ -103,6 +103,110 @@ def mouse_drag(x1: float, y1: float, x2: float, y2: float, duration: float = 0.3
     _post(up)
 
 
+def _catmull_rom(points: list[tuple[float, float]], closed: bool = False, samples: int = 10) -> list[tuple[float, float]]:
+    """Densify a polyline with a Catmull-Rom spline (passes through every control point)."""
+    pts = [(float(x), float(y)) for x, y in points]
+    if len(pts) < 3:
+        return pts + ([pts[0]] if closed and len(pts) >= 2 else [])
+    if closed:
+        ext = [pts[-1]] + pts + [pts[0], pts[1]]
+    else:
+        ext = [pts[0]] + pts + [pts[-1]]
+    out: list[tuple[float, float]] = []
+    for i in range(len(ext) - 3):
+        p0, p1, p2, p3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
+        for j in range(samples):
+            t = j / float(samples)
+            t2, t3 = t * t, t * t * t
+            x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                       + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+            y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                       + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+            out.append((x, y))
+    if closed:
+        out.append(pts[0])
+    else:
+        out.append(pts[-1])
+    return out
+
+
+def draw_polyline(
+    points: list[tuple[float, float]],
+    *,
+    closed: bool = False,
+    smooth: bool = True,
+    duration_s: float = 0.0,
+    speed: float = 0.0,
+    frequency: int = 60,
+    settle_s: float = 0.015,
+) -> dict:
+    """Draw one stroke with real CGEvent mouse down → dragged path → up.
+
+    points: global screen points (top-left origin). If smooth, Catmull-Rom interpolation is applied
+    (closed strokes connect back to the first point). duration_s controls stroke time; if duration_s<=0
+    and speed>0, duration = path_length_px / speed; if both 0, duration auto-scales with length
+    (clamped 0.12–1.5s). Returns {"events", "duration_s", "distance"}.
+    """
+    pts = [(float(x), float(y)) for x, y in (points or [])]
+    if len(pts) < 2:
+        return {"events": 0, "duration_s": 0.0, "distance": 0.0}
+    path = _catmull_rom(pts, closed=closed) if smooth else (pts + ([pts[0]] if closed else []))
+    if len(path) < 2:
+        return {"events": 0, "duration_s": 0.0, "distance": 0.0}
+    cum = [0.0]
+    for a, b in zip(path, path[1:]):
+        cum.append(cum[-1] + ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5)
+    total = cum[-1]
+    if total < 0.5:
+        return {"events": 0, "duration_s": 0.0, "distance": 0.0}
+    dur = max(0.0, float(duration_s or 0.0))
+    spd = max(0.0, float(speed or 0.0))
+    if dur <= 0.0:
+        dur = (total / spd) if spd > 0.0 else max(0.12, min(1.5, total / 700.0))
+    dur = max(0.04, min(10.0, dur))
+    freq = max(1, min(180, int(frequency or 60)))
+    n = max(3, min(2000, int(round(dur * freq))))
+    interval = dur / n
+
+    def _at(dist: float) -> tuple[float, float]:
+        # binary search on cumulative arc lengths
+        lo, hi = 0, len(cum) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if cum[mid] <= dist:
+                lo = mid
+            else:
+                hi = mid
+        seg = cum[hi] - cum[lo]
+        f = 0.0 if seg <= 1e-9 else (dist - cum[lo]) / seg
+        a, b = path[lo], path[hi]
+        return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+
+    btn = Quartz.kCGMouseButtonLeft
+    start = path[0]
+    mouse_move(start[0], start[1], settle=settle_s)
+    down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (float(start[0]), float(start[1])), btn)
+    _post(down)
+    start_delay = max(0.0, float(settle_s))
+    if start_delay:
+        time.sleep(start_delay)
+    posted = 1
+    last = start
+    for i in range(1, n + 1):
+        x, y = _at(total * i / n) if i < n else path[-1]
+        ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, (float(x), float(y)), btn)
+        _post(ev)
+        posted += 1
+        last = (x, y)
+        if i < n:
+            time.sleep(interval)
+    time.sleep(max(0.01, float(settle_s)))
+    up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (float(last[0]), float(last[1])), btn)
+    _post(up)
+    posted += 1
+    return {"events": posted, "duration_s": round(dur, 3), "distance": round(total, 1)}
+
+
 def scroll(
     dy: float,
     dx: float = 0,

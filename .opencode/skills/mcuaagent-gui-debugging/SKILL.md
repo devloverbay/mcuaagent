@@ -113,6 +113,16 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
     predictions and starts a fresh window from the post-scroll observation.
   - Direct CLI: `mcuaagent scroll --dy -20 --duration 0.6 --speed 40 --unit line`
     (`--speed 0` uses dy/dx as total; `--no-move` skips observation/window centering).
+- Freehand drawing (`action_hint: draw`, config `draw.enabled: true` only in all-DeepSeek profile):
+  - Planner outputs `draw` + instruction describing what to draw (never click/scroll fake steps).
+  - `DeepSeekDecisionClient.plan_drawing(clean_screenshot, instruction, state, context)` asks DeepSeek for JSON:
+    `{"canvas_norm":[x0,y0,x1,y1] (screen norm1000), "strokes":[{"closed":bool,"smooth":bool,"duration_s":optional,"points":[[x,y],...] (0..1000 rel canvas)}]}`.
+    Trace: `step_*_draw_plan.json`; log `[draw] DeepSeek 生成绘图 JSON ...`.
+  - `ActionExecutor.draw_strokes()` maps canvas/strokes to global points and calls `mac_input.draw_polyline()` (Catmull-Rom smooth + arc-length resample + real CGEvent mouse down → dragged → up), supports `draw.duration_s` (0=auto), `draw.speed` px/s, `draw.frequency`, `draw.stroke_pause_s`.
+  - Verification: `RuleEngine` checks pixel change inside the canvas bbox with `draw.pixel_diff_threshold` (default 0.002) → `draw_pixel_change` PASS, else UNKNOWN → noul.
+  - SafetyGuard treats `draw` points like grid/vision (judged from subgoal keywords). After drawing, look-ahead window is cancelled/restarted from real observation.
+  - Direct CLI: `mcuaagent draw -c configs/all_deepseek_speculative.yaml --deepseek "画一只简笔画小熊猫"`
+    or `mcuaagent draw --json plan.json [--canvas x0 y0 x1 y1] [--duration D] [--speed S]`.
 
 ## 5. Debug commands / evidence collection
 

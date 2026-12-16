@@ -29,6 +29,19 @@ class ActionExecutor:
         self.scroll_duration_s = float(get("scroll.duration_s", 0.0) or 0.0)
         self.scroll_speed = float(get("scroll.speed", 0.0) or 0.0)
         self.scroll_frequency = int(get("scroll.frequency", 60) or 60)
+        # Freehand drawing defaults (config `draw:`)
+        self.draw_duration_s = float(get("draw.duration_s", 0.0) or 0.0)
+        self.draw_speed = float(get("draw.speed", 0.0) or 0.0)
+        self.draw_frequency = int(get("draw.frequency", 60) or 60)
+        self.draw_smooth = bool(get("draw.smooth", True))
+        self.draw_stroke_pause_s = float(get("draw.stroke_pause_s", 0.06) or 0.0)
+        default_canvas = get("draw.default_canvas_norm", [80.0, 160.0, 920.0, 900.0])
+        try:
+            self.draw_default_canvas = [float(v) for v in default_canvas][:4]
+        except Exception:
+            self.draw_default_canvas = [80.0, 160.0, 920.0, 900.0]
+        if len(self.draw_default_canvas) != 4:
+            self.draw_default_canvas = [80.0, 160.0, 920.0, 900.0]
 
     # ------------------------------------------------------------- safety
     def _resolve_safety(self, sd: SafetyDecision) -> tuple[bool, str, str]:
@@ -332,6 +345,114 @@ class ActionExecutor:
             safety_decision=sdec, safety_rule=srule, text=target, error="" if ok else err,
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
+
+    # ------------------------------------------------------------- drawing
+    def draw_strokes(
+        self,
+        strokes: list,
+        obs: Observation,
+        canvas_norm: Optional[list] = None,
+        *,
+        step: Optional[PlanStep] = None,
+        plan: Optional[Plan] = None,
+        duration_s: Optional[float] = None,
+        speed: Optional[float] = None,
+        smooth: Optional[bool] = None,
+    ) -> ActionResult:
+        """Draw JSON strokes with mouse-down/drag/up.
+
+        strokes: [{"points": [[x,y],...] (0..1000 relative to canvas), "closed": bool, "smooth": bool}, ...]
+        canvas_norm: [x0,y0,x1,y1] in the observation reference frame (norm1000) bounding the drawing area.
+        """
+        t0 = time.perf_counter()
+        fake = Candidate(id="draw_1", source="draw", text="绘图笔画", role="AXDrawStroke",
+                         fingerprint="draw|0|AXDrawStroke|strokes", rank=1)
+        sd = self.guard.check_choice(fake, step, plan, obs) if hasattr(self.guard, "check_choice") else SafetyDecision("allow", "", "")
+        proceed, sdec, srule = self._resolve_safety(sd)
+        if not proceed:
+            return self._blocked("draw", sd, fake, srule)
+        if obs is None or getattr(obs, "screenshot", None) is None:
+            return ActionResult(type="draw", method="cgEvent", result="failed", error="缺少当前观测/画布参照",
+                                safety_decision=sdec, safety_rule=srule, latency_ms=0)
+        frame = obs.frame_bounds()
+        if frame is None or frame.w <= 1 or frame.h <= 1:
+            return ActionResult(type="draw", method="cgEvent", result="failed", error="无法获取屏幕/窗口参照框",
+                                safety_decision=sdec, safety_rule=srule, latency_ms=0)
+        try:
+            cn = [float(v) for v in (canvas_norm if canvas_norm is not None else self.draw_default_canvas)][:4]
+        except Exception:
+            cn = list(self.draw_default_canvas)
+        if len(cn) != 4:
+            cn = list(self.draw_default_canvas)
+        x0, y0, x1, y1 = cn
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        x0, x1 = max(0.0, min(1000.0, x0)), max(0.0, min(1000.0, x1))
+        y0, y1 = max(0.0, min(1000.0, y0)), max(0.0, min(1000.0, y1))
+        if (x1 - x0) < 20 or (y1 - y0) < 20:
+            x0, y0, x1, y1 = [float(v) for v in self.draw_default_canvas]
+        canvas_px_pt = (frame.x + x0 / 1000.0 * frame.w, frame.y + y0 / 1000.0 * frame.h,
+                        frame.x + x1 / 1000.0 * frame.w, frame.y + y1 / 1000.0 * frame.h)
+        cw, ch = canvas_px_pt[2] - canvas_px_pt[0], canvas_px_pt[3] - canvas_px_pt[1]
+        dur = self.draw_duration_s if duration_s is None else max(0.0, float(duration_s or 0.0))
+        spd = self.draw_speed if speed is None else max(0.0, float(speed or 0.0))
+        sm_default = self.draw_smooth if smooth is None else bool(smooth)
+        substeps: list[dict] = []
+        self._ensure_screen_app_active(obs, substeps)
+        total_events = 0
+        total_dur = 0.0
+        drawn = 0
+        try:
+            for st in (strokes or []):
+                if not isinstance(st, dict):
+                    continue
+                raw_pts = st.get("points") or []
+                pts_global: list[tuple[float, float]] = []
+                for p in raw_pts:
+                    if not isinstance(p, (list, tuple)) or len(p) < 2:
+                        continue
+                    try:
+                        lx, ly = float(p[0]), float(p[1])
+                    except (TypeError, ValueError):
+                        continue
+                    lx = max(0.0, min(1000.0, lx))
+                    ly = max(0.0, min(1000.0, ly))
+                    pts_global.append((canvas_px_pt[0] + lx / 1000.0 * cw, canvas_px_pt[1] + ly / 1000.0 * ch))
+                if len(pts_global) < 2:
+                    continue
+                closed = bool(st.get("closed", False)) and len(pts_global) >= 3
+                sm = bool(st.get("smooth", sm_default))
+                st_dur = st.get("duration_s")
+                try:
+                    st_dur = float(st_dur) if st_dur is not None else dur
+                except (TypeError, ValueError):
+                    st_dur = dur
+                info = mac_input.draw_polyline(pts_global, closed=closed, smooth=sm, duration_s=st_dur, speed=spd,
+                                               frequency=self.draw_frequency)
+                total_events += int(info.get("events", 0))
+                total_dur += float(info.get("duration_s", 0.0))
+                drawn += 1
+                substeps.append({"method": "draw_stroke", "index": drawn, "points": len(pts_global), "closed": closed,
+                                 "smooth": sm, "events": info.get("events", 0), "duration_s": info.get("duration_s", 0.0),
+                                 "distance": info.get("distance", 0.0)})
+                if self.draw_stroke_pause_s > 0:
+                    time.sleep(self.draw_stroke_pause_s)
+        except Exception as e:
+            return ActionResult(type="draw", method="cgEvent", result="failed", error=f"绘图失败: {e}",
+                                safety_decision=sdec, safety_rule=srule, steps=substeps,
+                                latency_ms=int((time.perf_counter() - t0) * 1000))
+        if drawn == 0:
+            return ActionResult(type="draw", method="cgEvent", result="failed", error="没有可绘制的有效笔画（strokes 为空或点数不足）",
+                                safety_decision=sdec, safety_rule=srule, steps=substeps,
+                                latency_ms=int((time.perf_counter() - t0) * 1000))
+        canvas_rect = [round(x0, 1), round(y0, 1), round(x1 - x0, 1), round(y1 - y0, 1)]  # x,y,w,h norm1000
+        substeps.insert(0, {"method": "draw_canvas", "canvas_norm": canvas_rect})
+        summary = (f"strokes={drawn},events={total_events},canvas_norm={canvas_rect},"
+                   f"duration={total_dur:.2f}s,speed={spd:g}px/s")
+        return ActionResult(type="draw", method="cgEvent", result="ok", safety_decision=sdec, safety_rule=srule,
+                            text=summary, latency_ms=int((time.perf_counter() - t0) * 1000), steps=substeps)
 
     # ------------------------------------------------------------- misc
     def scroll(

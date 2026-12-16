@@ -100,6 +100,7 @@ class RuleEngine:
         self.ocr_reader = ocr_reader
         get = cfg.get if hasattr(cfg, "get") else (lambda k, d=None: d)
         self.pixel_diff_threshold = float(get("verify.pixel_diff_threshold", 0.015))
+        self.draw_pixel_diff_threshold = float(get("draw.pixel_diff_threshold", 0.002) or 0.002)
         self.margin_norm = float(get("verify.pixel_diff_margin_norm", 25.0))
         self.analysis_width = int(get("verify.image_analysis_width", 720))
         self.ocr_enabled = bool(get("ocr.enabled", True))
@@ -323,6 +324,31 @@ class RuleEngine:
             if readable:
                 return RuleResult("FAIL", "type_text_axvalue", ev, "可读输入框的 AXValue 不包含期望文本")
             return RuleResult("UNKNOWN", "type_text_axvalue", ev, "读不到输入框 AXValue，需 noul / OCR 判定")
+
+        # 4.5) drawing: pixel change inside the drawing canvas region (small strokes may be < whole-screen threshold)
+        if action.type == "draw":
+            ev: list[dict] = []
+            canvas_bbox = None
+            for s in (action.steps or []):
+                if isinstance(s, dict) and s.get("method") == "draw_canvas" and isinstance(s.get("canvas_norm"), (list, tuple)):
+                    try:
+                        canvas_bbox = tuple(float(v) for v in s["canvas_norm"][:4])
+                    except (TypeError, ValueError):
+                        canvas_bbox = None
+                    break
+            if before is not None and before.screenshot is not None and after.screenshot is not None:
+                ratio = region_diff_ratio(
+                    before.screenshot, after.screenshot, bbox_norm=canvas_bbox, margin_norm=0.0,
+                    analysis_width=self.analysis_width,
+                )
+                status = "PASS" if ratio > self.draw_pixel_diff_threshold else "UNKNOWN"
+                ev.append({"type": "draw_pixel_diff", "ratio": round(ratio, 5),
+                           "threshold": self.draw_pixel_diff_threshold, "canvas_norm": canvas_bbox, "status": status})
+                if status == "PASS":
+                    return RuleResult("PASS", "draw_pixel_change", ev)
+                return RuleResult("UNKNOWN", "draw_pixel_change", ev, "画布区域未观察到明显新增笔迹（需 noul 判定）")
+            return RuleResult("UNKNOWN", "draw_pixel_change", [{"type": "draw_pixel_diff", "status": "UNKNOWN", "detail": "缺少截图"}],
+                              "缺少绘图前后截图")
 
         # 5) generic change evidence for click / press_key / scroll
         change, evidence = self._change_evidence(before, after, candidate)

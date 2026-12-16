@@ -68,6 +68,7 @@ class DeepSeekDecisionClient:
         self.max_tokens = int(get("decision.deepseek.max_tokens", 900) or 900)
         self.reasoning_effort = str(get("decision.deepseek.reasoning_effort", get("llm.reasoning_effort", "none")) or "").strip()
         self.stream = bool(get("speculation.stream", True))
+        self.draw_max_tokens = int(get("draw.max_tokens", 3000) or 3000)
         self.last_error = ""
         self.last_cache_hit = False
         self._transport = transport
@@ -418,6 +419,101 @@ class DeepSeekDecisionClient:
             }
         except Exception as e:
             return {"error": str(e), "latency_ms": int((time.perf_counter() - t0) * 1000)}
+
+    def plan_drawing(
+        self,
+        image_data_url: Optional[str],
+        instruction: str,
+        state: dict,
+        *,
+        context: Optional[dict] = None,
+    ) -> dict:
+        """Ask DeepSeek to output a real JSON drawing plan: strokes of points in canvas coordinates.
+
+        Output contract:
+          {"canvas_norm":[x0,y0,x1,y1] (full-screen norm1000 drawing area),
+           "strokes":[{"closed":bool,"smooth":bool,"duration_s":optional,"points":[[x,y],...]}...],
+           "reason":"..."}
+        Stroke points are 0..1000 relative to canvas_norm (top-left origin). Returns {"ok":True,...} or {"error":...}.
+        """
+        t0 = time.perf_counter()
+        ctx = context or {}
+        state = state or {}
+        lines = [
+            f"应用：{state.get('app', '未知')}；窗口：{state.get('window', '')}。",
+        ]
+        if ctx.get("task"):
+            lines.append(f"用户任务：{ctx.get('task')}")
+        lines.extend([
+            f"你现在要为 GUI Agent 生成真实的鼠标绘制路径，绘制内容：{instruction}",
+            "根据截图确定可用绘图区域（避开工具栏、标题栏、侧边栏），给出 canvas_norm=[x0,y0,x1,y1]（整屏 norm1000，"
+            "x0,y0 左上角，x1,y1 右下角；一般占屏幕中部大部分区域）。",
+            "在画布坐标系内（0..1000，x 向右、y 向下，左上为 0,0，右下为 1000,1000）用多条笔画绘制目标。",
+            "技巧：",
+            "- 圆/椭圆：用 10–18 个点绕一圈，closed=true，smooth=true（例如画头、眼睛、鼻子、身体、耳朵）。",
+            "- 曲线/轮廓：用 8–30 个点，smooth=true；直线/短线用 2–4 个点，smooth=false 或 true 均可。",
+            "- 先画大轮廓，再画内部细节；笔画要连贯、坐标保持在画布 40..960 内，避免涂满整个画布；不要写文字。",
+            "- 如果画动物（如小熊猫）：圆头 + 两只尖耳朵 + 眼圈/眼睛 + 鼻子 + 嘴 + 圆身体 + 四肢 + 尾巴，使用多条 strokes 表示。",
+            "只输出一个 JSON 对象，不要解释、不要 Markdown：",
+            '{"canvas_norm":[x0,y0,x1,y1],"strokes":[{"closed":false,"smooth":true,"points":[[x,y],...]},...],"reason":"简短原因"}',
+        ])
+        user_content = self._user_content("\n".join(lines), image_data_url)
+        messages = [
+            {"role": "system", "content": "你是 MCUAAgent 的绘图规划器。只输出一个合法 JSON 对象，strokes 是真实鼠标拖动路径。"},
+            {"role": "user", "content": user_content},
+        ]
+        try:
+            obj = self._json_chat(messages, max_tokens=self.draw_max_tokens)
+            raw_strokes = obj.get("strokes")
+            if isinstance(raw_strokes, dict):
+                raw_strokes = [raw_strokes]
+            if not isinstance(raw_strokes, list) or not raw_strokes:
+                raise DeepSeekError("绘图响应缺少 strokes 数组")
+            strokes: list[dict] = []
+            for st in raw_strokes[:60]:
+                if isinstance(st, list):
+                    st = {"points": st}
+                if not isinstance(st, dict):
+                    continue
+                pts = []
+                for p in (st.get("points") or [])[:200]:
+                    if isinstance(p, (list, tuple)) and len(p) >= 2:
+                        try:
+                            x = max(0.0, min(1000.0, float(p[0])))
+                            y = max(0.0, min(1000.0, float(p[1])))
+                            pts.append([round(x, 1), round(y, 1)])
+                        except (TypeError, ValueError):
+                            continue
+                if len(pts) < 2:
+                    continue
+                item = {"points": pts, "closed": bool(st.get("closed", False)) and len(pts) >= 3,
+                        "smooth": bool(st.get("smooth", True))}
+                if st.get("duration_s") is not None:
+                    try:
+                        item["duration_s"] = max(0.0, float(st.get("duration_s")))
+                    except (TypeError, ValueError):
+                        pass
+                strokes.append(item)
+            if not strokes:
+                raise DeepSeekError("绘图响应中没有有效笔画（每条至少 2 个点）")
+            canvas = obj.get("canvas_norm") or obj.get("canvas")
+            cn = None
+            if isinstance(canvas, (list, tuple)) and len(canvas) == 4:
+                try:
+                    vals = [max(0.0, min(1000.0, float(v))) for v in canvas]
+                    if abs(vals[2] - vals[0]) >= 20 and abs(vals[3] - vals[1]) >= 20:
+                        cn = [min(vals[0], vals[2]), min(vals[1], vals[3]),
+                              max(vals[0], vals[2]), max(vals[1], vals[3])]
+                except (TypeError, ValueError):
+                    cn = None
+            return {
+                "ok": True, "canvas_norm": cn, "strokes": strokes,
+                "count": len(strokes), "total_points": sum(len(s["points"]) for s in strokes),
+                "reason": str(obj.get("reason") or "")[:240], "raw": obj,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e), "latency_ms": int((time.perf_counter() - t0) * 1000)}
 
     def noul(self, image_data_url: str, instruction: str, state: dict) -> tuple[Optional[float], int, str]:
         t0 = time.perf_counter()

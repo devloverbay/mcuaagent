@@ -105,6 +105,18 @@ vision:
   refine_crop_norm: 300    # 二次裁剪窗口边长（norm1000；300=屏幕 30% 范围）
   min_confidence: 0.25     # 低于该置信度不盲目点击
 
+draw:
+  # 自由绘制（真实 CGEvent 按下-拖动-抬起）：DeepSeek 输出 JSON strokes 后由 ActionExecutor.draw_strokes 执行
+  enabled: false            # 默认 2B/Orchestrator 路径不启用；全 DeepSeek + 超前推理配置里设为 true
+  smooth: true              # Catmull-Rom 样条平滑经过控制点
+  duration_s: 0.0           # 单笔固定时长；0=按 speed 或笔画长度自动
+  speed: 0                  # 笔画速度 px/s；>0 且 duration_s=0 时 duration=length/speed
+  frequency: 60             # 拖动事件频率 Hz
+  stroke_pause_s: 0.06      # 笔画之间停顿
+  max_tokens: 3000          # plan_drawing 让 DeepSeek 输出 strokes JSON 的 max_tokens
+  default_canvas_norm: [80, 160, 920, 900]  # 模型没给合法 canvas_norm 时的画布区域 [x0,y0,x1,y1] norm1000
+  pixel_diff_threshold: 0.002  # 画布区域像素变化比例超过该值 → 规则 PASS
+
 scroll:
   # 滑动/滚轮默认参数（计划步骤 scroll_duration_s / scroll_speed 或 CLI --duration / --speed 可覆盖）
   unit: "${MCUAAGENT_SCROLL_UNIT:-line}"          # line（行）| pixel（像素）
