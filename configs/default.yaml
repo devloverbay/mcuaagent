@@ -97,6 +97,14 @@ execution:
   # 输入文字前先 ⌘A 全选再粘贴（替换输入框里已有的残留文字；默认关，GUI 场景建议开）
   select_all_before_type: "${MCUAAGENT_SELECT_ALL_BEFORE_TYPE:-0}"
 
+vision:
+  # 视觉点选兜底：AX/OCR 候选里找不到目标按钮（如 Notes 截断的工具栏/图标按钮）时，让多模态模型直接看干净截图输出 norm1000 坐标
+  enabled: true
+  image_max_side: 1024     # 干净截图发给视觉定位器时的最长边
+  refine: true             # 二次调用：围绕粗定位点裁剪放大再定位一次（更准，额外约 1 次模型调用）
+  refine_crop_norm: 300    # 二次裁剪窗口边长（norm1000；300=屏幕 30% 范围）
+  min_confidence: 0.25     # 低于该置信度不盲目点击
+
 scroll:
   # 滑动/滚轮默认参数（计划步骤 scroll_duration_s / scroll_speed 或 CLI --duration / --speed 可覆盖）
   unit: "${MCUAAGENT_SCROLL_UNIT:-line}"          # line（行）| pixel（像素）

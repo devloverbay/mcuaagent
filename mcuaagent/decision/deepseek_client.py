@@ -363,6 +363,62 @@ class DeepSeekDecisionClient:
         except Exception as e:
             return MergedReply(error=str(e), latency_ms=int((time.perf_counter() - t0) * 1000))
 
+    def ground_point(
+        self,
+        image_data_url: str,
+        instruction: str,
+        state: dict,
+        *,
+        context: Optional[dict] = None,
+        hint: str = "",
+    ) -> dict:
+        """Visual point grounding fallback when the AX/OCR candidate list lacks the target control.
+
+        Sends the clean screenshot to DeepSeek and asks for the target's center point in norm1000
+        coordinates (x 0–1000 left→right, y 0–1000 top→bottom) plus confidence.
+        Returns {"x": float, "y": float, "confidence": float, "reason": str, "latency_ms": int} or {"error": ...}.
+        """
+        t0 = time.perf_counter()
+        ctx = context or {}
+        state = state or {}
+        lines = [
+            f"应用：{state.get('app', '未知')}；窗口：{state.get('window', '')}。",
+        ]
+        if ctx.get("task"):
+            lines.append(f"用户任务：{ctx.get('task')}")
+        if hint:
+            lines.append(hint)
+        lines.extend([
+            f"要找的目标控件/位置：{instruction}",
+            "控件树（AX/OCR）里可能没有这个按钮/图标；请直接根据截图的视觉位置定位。",
+            "输出坐标使用整张图片的 norm1000：x 从 0（最左）到 1000（最右），y 从 0（最上）到 1000（最下）。",
+            "只输出一个 JSON 对象：",
+            '{"x":0到1000的数字,"y":0到1000的数字,"confidence":0.0到1.0,"reason":"简短原因"}',
+        ])
+        messages = [
+            {"role": "system", "content": "你是 MCUAAgent 的视觉定位器。只输出一个合法 JSON 对象，不要 Markdown 代码块。"},
+            {"role": "user", "content": self._user_content("\n".join(lines), image_data_url)},
+        ]
+        try:
+            obj = self._json_chat(messages)
+            x = obj.get("x")
+            y = obj.get("y")
+            if (x is None or y is None) and isinstance(obj.get("point"), (list, tuple)) and len(obj["point"]) >= 2:
+                x, y = obj["point"][0], obj["point"][1]
+            if x is None or y is None:
+                raise DeepSeekError(f"视觉定位响应缺少 x/y: {json.dumps(obj, ensure_ascii=False)[:160]}")
+            xf = max(0.0, min(1000.0, float(x)))
+            yf = max(0.0, min(1000.0, float(y)))
+            return {
+                "x": xf, "y": yf,
+                "confidence": _clamp01(obj.get("confidence"), 0.5),
+                "reason": str(obj.get("reason") or "")[:240],
+                "raw": obj,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            }
+        except Exception as e:
+            return {"error": str(e), "latency_ms": int((time.perf_counter() - t0) * 1000)}
+
     def noul(self, image_data_url: str, instruction: str, state: dict) -> tuple[Optional[float], int, str]:
         t0 = time.perf_counter()
         prompt = (

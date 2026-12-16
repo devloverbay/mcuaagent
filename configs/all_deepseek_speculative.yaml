@@ -58,6 +58,14 @@ llm:
 execution:
   select_all_before_type: true
 
+vision:
+  # AX/OCR 候选缺失目标（如 Notes 工具栏图标没有 bbox/中文 OCR 乱码）时：干净截图直接视觉定位坐标
+  enabled: true
+  image_max_side: 1024
+  refine: true
+  refine_crop_norm: 300
+  min_confidence: 0.25
+
 scroll:
   # 滑动/滚轮默认参数；计划步骤的 scroll_duration_s / scroll_speed 或 CLI `mcuaagent scroll --duration --speed` 可覆盖
   unit: line

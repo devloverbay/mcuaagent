@@ -20,13 +20,14 @@ import random
 import time
 from typing import Any, Callable, Optional
 
+from ..candidates import coords
 from ..candidates.builder import CandidateBuilder
 from ..candidates.marks import render_marks
 from ..decision.planner_llm import LLMPlanner
 from ..exec.executor import ActionExecutor
 from ..mac import apps as mac_apps
 from ..mac.capture import data_url_from_pil
-from ..models import ActionResult, Candidate, Decision, Observation, ObservationError, Plan, PlanStep, TaskResult
+from ..models import ActionResult, Candidate, Decision, Observation, ObservationError, Plan, PlanStep, Rect, TaskResult
 from ..obs.summary import summarize_obs
 from ..safety.guard import SafetyGuard
 from ..verify.rules import RuleEngine
@@ -86,6 +87,12 @@ class SpeculativeRunner:
         self.history_for_llm = int(get("runtime.history_for_llm", 4))
         self.done_threshold = float(get("thresholds.done", 0.7))
         self.verify_threshold = float(cfg.thresholds.get("verify", 0.6)) if hasattr(cfg, "thresholds") else float(get("thresholds.verify", 0.6))
+        # visual point grounding fallback when AX/OCR candidates lack the target button/icon
+        self.vision_enabled = bool(get("vision.enabled", True)) and callable(getattr(client, "ground_point", None))
+        self.vision_image_max_side = int(get("vision.image_max_side", 1024) or 1024)
+        self.vision_refine = bool(get("vision.refine", True))
+        self.vision_crop_norm = float(get("vision.refine_crop_norm", 300) or 300)
+        self.vision_min_conf = float(get("vision.min_confidence", 0.25) or 0.25)
         self.trace: Optional[TraceWriter] = None
         self.engine: Optional[SpeculativeEngine] = None
         self._last_spec_emit = 0.0
@@ -216,6 +223,89 @@ class SpeculativeRunner:
         self._emit("plan", plan=new_plan, ms=None)
         return new_plan
 
+    def _vision_ground_choose(self, *, obs: Observation, step: PlanStep, plan: Plan, task: str,
+                              trace_prefix: str) -> tuple[Optional[Candidate], Optional[Decision]]:
+        """Direct visual point grounding fallback: AX/OCR has no matching control (truncated tree / icon-only
+        toolbar button), so ask DeepSeek to return norm1000 coordinates from the clean screenshot, with an
+        optional zoomed-crop refinement call. SafetyGuard still checks the step; executor does occlusion check."""
+        if not self.vision_enabled or obs is None or getattr(obs, "screenshot", None) is None:
+            return None, None
+        img = obs.screenshot
+        state = {"app": obs.app_bundle or obs.app_name, "window": obs.window.title if obs.window else "", "step": 0}
+        ctx = {"task": task, "goal": getattr(plan, "goal", "")}
+        t0 = time.perf_counter()
+        url = data_url_from_pil(img, max_side=self.vision_image_max_side)
+        try:
+            res = self.client.ground_point(url, step.instruction, state, context=ctx)
+        except Exception as e:
+            res = {"error": str(e)}
+        total_lat = int((time.perf_counter() - t0) * 1000)
+        if not isinstance(res, dict) or res.get("error"):
+            self._note(f"  [vision] 视觉定位失败：{str((res or {}).get('error', 'unknown'))[:120]}")
+            if self.trace is not None:
+                self.trace.save_json(f"{trace_prefix}_vision.json", {"stage": "coarse", "error": (res or {}).get("error", "unknown")})
+            return None, None
+        x = float(res.get("x", 0.0))
+        y = float(res.get("y", 0.0))
+        conf = float(res.get("confidence", 0.0) or 0.0)
+        reason = str(res.get("reason") or "")
+        coarse = {"x": x, "y": y, "confidence": conf, "reason": reason, "latency_ms": res.get("latency_ms")}
+        # optional zoomed second pass for small icons (crop around the coarse point, map local norm1000 back)
+        if self.vision_refine and img is not None and self.vision_crop_norm > 0:
+            try:
+                W, H = img.size
+                half = self.vision_crop_norm / 2.0
+                x0, x1 = max(0.0, x - half), min(1000.0, x + half)
+                y0, y1 = max(0.0, y - half), min(1000.0, y + half)
+                px0, px1 = int(x0 / 1000.0 * W), max(int(x0 / 1000.0 * W) + 1, int(x1 / 1000.0 * W))
+                py0, py1 = int(y0 / 1000.0 * H), max(int(y0 / 1000.0 * H) + 1, int(y1 / 1000.0 * H))
+                crop = img.crop((px0, py0, min(W, px1), min(H, py1)))
+                if crop.width >= 16 and crop.height >= 16:
+                    curl = data_url_from_pil(crop, max_side=768)
+                    hint = (f"这是从原图裁剪并放大的局部图，对应原图 norm1000 区域 x∈[{x0:.0f},{x1:.0f}], "
+                            f"y∈[{y0:.0f},{y1:.0f}]；粗定位点约在原图 ({x:.0f},{y:.0f})。"
+                            "请在这张局部放大图中重新精确定位目标，坐标相对本局部图 norm1000。")
+                    res2 = self.client.ground_point(curl, step.instruction, state, context=ctx, hint=hint)
+                    if isinstance(res2, dict) and not res2.get("error"):
+                        lx, ly = float(res2.get("x", 0.0)), float(res2.get("y", 0.0))
+                        c2 = float(res2.get("confidence", 0.0) or 0.0)
+                        nx = x0 + lx / 1000.0 * (x1 - x0)
+                        ny = y0 + ly / 1000.0 * (y1 - y0)
+                        res = res2
+                        x, y, conf = max(0.0, min(1000.0, nx)), max(0.0, min(1000.0, ny)), c2
+                        reason = str(res2.get("reason") or reason)
+                        self._note(f"  [vision] 局部放大二次定位 ({x:.0f},{y:.0f}) conf={conf:.2f}")
+            except Exception as e:
+                self._note(f"  [vision] 局部精修跳过：{type(e).__name__}: {e}")
+        total_lat = int((time.perf_counter() - t0) * 1000)
+        if self.trace is not None:
+            self.trace.save_json(f"{trace_prefix}_vision.json", {"stage": "final", "coarse": coarse,
+                                                                 "final": {"x": x, "y": y, "confidence": conf, "reason": reason},
+                                                                 "latency_ms": total_lat})
+        if conf < self.vision_min_conf:
+            self._note(f"  [vision] 视觉定位置信度 {conf:.2f} < {self.vision_min_conf:.2f}，不点击")
+            return None, None
+        frame = obs.frame_bounds()
+        if frame is None or frame.w <= 1 or frame.h <= 1:
+            return None, None
+        px, py = coords.norm_to_pt(x, y, frame)
+        size = max(8.0, min(frame.w, frame.h) * 0.012)
+        rect = Rect(px - size / 2.0, py - size / 2.0, size, size)
+        bn = coords.rect_to_norm(rect, frame)
+        cand = Candidate(
+            id="vision_1", source="vision", text=f"视觉定位点 ({x:.0f},{y:.0f})", role="AXVisualPoint",
+            role_description="DeepSeek 视觉定位点击", actions=["CLICK:vision"], enabled=True,
+            bbox_pt=rect, bbox_norm=bn, point_norm=(x, y), score=conf, rank=1,
+            fingerprint=f"vision|0|AXVisualPoint|{x:.0f},{y:.0f}|{int(round(bn[0]))},{int(round(bn[1]))}",
+            pid=int(getattr(obs, "app_pid", 0) or 0),
+            window_id=int(obs.window.window_id) if obs.window is not None else 0,
+        )
+        d = Decision(choice=cand.id, p_none=0.0, confidence=conf, done=0.0, latency_ms=total_lat,
+                     raw_excerpt=f"(vision grounding x={x:.1f},y={y:.1f},conf={conf:.2f}: {reason})")
+        self.timings["decide_ms"] += total_lat
+        self._note(f"  [vision] AX/OCR 候选缺失 → DeepSeek 视觉定位 ({x:.0f},{y:.0f}) norm1000 conf={conf:.2f}（{total_lat}ms）")
+        return cand, d
+
     def _sync_decide(self, obs: Observation, candidates: list[Candidate], marks, step: PlanStep, state: dict,
                      plan: Plan, step_no: int, trace_prefix: str, *, task: str = "",
                      history: Optional[list[dict]] = None) -> Decision:
@@ -284,6 +374,10 @@ class SpeculativeRunner:
         d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix, task=task, history=history)
         valid = {c.id: c for c in candidates}
         if d.error or d.choice not in valid:
+            # 同步决策也找不到候选（控件树截断/图标按钮无文字）→ 干净截图做视觉坐标定位兜底
+            vc, vd = self._vision_ground_choose(obs=obs, step=step, plan=plan, task=task, trace_prefix=trace_prefix)
+            if vc is not None:
+                return vc, vd, "vision", True
             return None, d, "deepseek", need_restart_next
         return valid[d.choice], d, "deepseek", need_restart_next
 
@@ -298,6 +392,9 @@ class SpeculativeRunner:
         d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix, task=task, history=history)
         valid = {c.id: c for c in candidates}
         if d.error or d.choice not in valid:
+            vc, vd = self._vision_ground_choose(obs=obs, step=step, plan=plan, task=task, trace_prefix=trace_prefix)
+            if vc is not None:
+                return vc, vd
             return None, d
         return valid[d.choice], d
 
@@ -481,16 +578,18 @@ class SpeculativeRunner:
                         obs=obs, candidates=candidates, marks=marks, step=step, step_no=steps_used,
                         plan=plan, trace_prefix=prefix, cursor=cursor, task=task, history=history,
                     )
-                    source, need_restart_next = "deepseek_sync", True
+                    source = "vision" if (cand is not None and cand.source == "vision") else "deepseek_sync"
+                    need_restart_next = True
                 else:
                     cand, dec, source, need_restart_next = self._choose_candidate(
                         task=task, plan=plan, step=step, step_no=steps_used, cursor=cursor, obs=obs, candidates=candidates,
                         marks=marks, marks_url=marks_url, history=history, trace_prefix=prefix, force_restart=force_restart,
                     )
                 used_sync = source.startswith("deepseek")
-                force_restart = bool(need_restart_next or used_sync)
-                if used_sync:
-                    force_sync_step = True  # stays in sync mode until this step passes verification
+                used_recovery = used_sync or source == "vision"
+                force_restart = bool(need_restart_next or used_recovery)
+                if used_recovery:
+                    force_sync_step = True  # stays in sync/recovery mode until this step passes verification
                 if cand is None:
                     # DeepSeek could not pick a valid candidate: replan from the real screen
                     why = dec.error if dec is not None and dec.error else f"DeepSeek 决策无效：{getattr(dec, 'choice', '?')}"
@@ -502,7 +601,9 @@ class SpeculativeRunner:
                     plan, retry, next_obs, force_restart, force_sync_step = new_plan, 0, None, True, True
                     continue
                 route = type("R", (), {"kind": "choice", "source": source, "choice": cand.id, "decision": dec,
-                                       "reason": f"超前推理命中（{source}）" if source.startswith("speculative") else "全 DeepSeek 同步决策",
+                                       "reason": (f"超前推理命中（{source}）" if source.startswith("speculative")
+                                                  else ("AX/OCR 候选缺失 → DeepSeek 视觉坐标定位" if source == "vision"
+                                                        else "全 DeepSeek 同步决策")),
                                        "candidate": cand})()
                 self._emit("route", step=steps_used, route=route, candidates=candidates)
                 self.trace.save_json(prefix + "_route.json", {**route.__dict__, "spec_stats": self.engine.stats if self.engine else {}})
@@ -551,7 +652,8 @@ class SpeculativeRunner:
                 # Speculative / predicted clicks: if noul was asked and strongly disagrees (e.g. rule says
                 # state_changed PASS while the model sees the same wrong screen), do not trust rule_first alone.
                 if (
-                    verification.passed and self.require_spec_noul_agree and str(source).startswith("speculative")
+                    verification.passed and self.require_spec_noul_agree
+                    and (str(source).startswith("speculative") or source == "vision")
                     and cand.source != "key" and not sent and not typed_text
                     and verification.noul_score is not None
                     and float(verification.noul_score) < self.verify_threshold
@@ -585,8 +687,8 @@ class SpeculativeRunner:
                             ncan = self.builder.build(after, ns.instruction) if after is not None and after.screenshot is not None else []
                             nm = render_marks(after.screenshot, ncan) if after is not None and after.screenshot is not None else None
                             nurl = data_url_from_pil(nm, max_side=self.image_max_side) if nm is not None else ""
-                            if used_sync:
-                                force_restart = True  # cancelled during sync recovery -> start fresh window from real obs
+                            if used_recovery:
+                                force_restart = True  # cancelled during sync/vision recovery -> start fresh window from real obs
                             self.engine.ensure(task=task, plan=plan, history=history[-self.history_for_llm:], obs_summary=summarize_obs(after),
                                                cursor=ncursor, candidates=ncan, image_data_url=nurl, force_restart=force_restart)
                             force_restart = False  # fresh window was already started from the real post-action observation

@@ -118,10 +118,10 @@ class SafetyGuard:
     def check_choice(self, candidate: Candidate, step: Optional[PlanStep], plan: Optional[Plan], obs: Optional[Observation]) -> SafetyDecision:
         text = (candidate.text or "").strip()
         norm = normalize_text(text)
-        if getattr(candidate, "source", "") == "grid":
-            # A grid point has no label (it is a pixel coordinate found on the screenshot), so its text is neutral.
-            # Judge the risk from the subgoal instead: send-type steps go through the whitelist, dangerous
-            # keywords in the instruction require confirmation — otherwise a grid click could bypass safety.
+        if getattr(candidate, "source", "") in ("grid", "vision"):
+            # A grid/vision point has no label (it is a pixel coordinate found on the screenshot), so its text is
+            # neutral. Judge the risk from the subgoal instead: send-type steps go through the whitelist,
+            # dangerous keywords in the instruction require confirmation — otherwise a point click bypasses safety.
             instr = (getattr(step, "instruction", "") or "") if step is not None else ""
             hint = (getattr(step, "action_hint", "") or "") if step is not None else ""
             ninstr = normalize_text(instr)
@@ -135,7 +135,7 @@ class SafetyGuard:
                 nk = normalize_text(kw)
                 if nk and nk in ninstr:
                     return SafetyDecision("confirm", f"danger_keyword:{kw}",
-                                          f"子目标「{instr[:30]}」命中危险动作关键词「{kw}」，网格定位点击需要确认")
+                                          f"子目标「{instr[:30]}」命中危险动作关键词「{kw}」，视觉定位点击需要确认")
             return SafetyDecision("allow", "", "")
         for kw in self.dangerous_keywords:
             nk = normalize_text(kw)

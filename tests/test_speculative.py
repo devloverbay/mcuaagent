@@ -338,6 +338,76 @@ def test_speculative_runner_miss_uses_one_sync_call_then_resumes_prediction(tmp_
     assert 2 in client.calls
 
 
+def test_deepseek_ground_point_returns_norm1000_coordinates():
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompt = body["messages"][-1]["content"]
+        text = prompt if isinstance(prompt, str) else prompt[0]["text"]
+        assert "目标控件/位置" in text and "norm1000" in text
+        content = {"x": 123.4, "y": 456.7, "confidence": 0.83, "reason": "绿色全屏按钮"}
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(content, ensure_ascii=False)}}]})
+
+    cfg = make_cfg(decision__api="deepseek", llm__base_url="https://api.deepseek.test/v1", llm__model="deepseek-flash",
+                   speculation__stream=False)
+    client = DeepSeekDecisionClient(cfg, transport=httpx.MockTransport(handler))
+    res = client.ground_point("data:image/png;base64,AAA", "点击左上角绿色全屏按钮", {"app": "Notes", "window": "路演"},
+                              context={"task": "全屏备忘录"})
+    assert res["x"] == pytest.approx(123.4) and res["y"] == pytest.approx(456.7) and res["confidence"] == pytest.approx(0.83)
+    assert "error" not in res
+    client.close()
+
+
+class _FakeDeepSeekClientVision(_FakeDeepSeekClient):
+    """Candidates lack the button (None valid); vision grounding returns coordinates instead."""
+
+    def __init__(self):
+        super().__init__()
+        self.ground_calls = []
+
+    def complete_json(self, messages, on_event=None, max_tokens=None):
+        content = messages[-1]["content"]
+        text = content if isinstance(content, str) else content[0]["text"]
+        self.calls.append(_marked_step(messages))
+        if on_event:
+            on_event({"type": "content_delta", "delta": "{"})
+        return {"action_type": "click", "target_text": "完全不存在的按钮", "confidence": 0.8}
+
+    def decide(self, *a, **k):
+        return Decision(choice="none", error="", latency_ms=1)
+
+    def ground_point(self, image_data_url, instruction, state, *, context=None, hint=""):
+        self.ground_calls.append({"hint": hint, "instruction": instruction})
+        if hint:
+            return {"x": 500.0, "y": 500.0, "confidence": 0.9, "reason": "zoomed center", "latency_ms": 5}
+        return {"x": 200.0, "y": 100.0, "confidence": 0.85, "reason": "top-left area", "latency_ms": 10}
+
+
+def test_speculative_runner_uses_vision_grounding_when_candidates_lack_target(tmp_path):
+    steps = [PlanStep(1, "点击左上角绿色全屏按钮", action_hint="click")]
+    plan = Plan(goal="全屏备忘录", steps=steps, done_rule={"type": "all", "checks": [{"type": "app", "value": "com.apple.Notes"}]})
+    cands = [make_candidate("ax_1", "备忘录")]
+    obs = make_obs(phase="before", title="路演", app="备忘录", bundle="com.apple.Notes", screenshot=make_image(size=(400, 300)))
+    cfg = make_cfg(speculation__enabled=True, speculation__width=2, speculation__wait_s=3.0,
+                   vision__enabled=True, vision__refine=True, vision__min_confidence=0.25,
+                   runtime__max_steps=4, verify__fast_strong_pass=False)
+    client = _FakeDeepSeekClientVision()
+    executor = _FakeExecutor()
+    events = []
+    runner = SpeculativeRunner(
+        cfg, observer=_FakeObserver(obs), planner=_FakePlanner(plan), executor=executor, verifier=_FakeVerifier(),
+        rule_engine=_FakeRuleEngine(), safety=_FakeSafety(), builder=_FakeBuilder(cands), client=client,
+        on_event=lambda k, d: events.append((k, d)), runs_dir=str(tmp_path),
+    )
+    result = runner.run("全屏备忘录")
+    assert result.status == "SUCCESS"
+    # candidate list had no full-screen button -> true prediction miss -> sync Decides none -> vision coordinates click
+    assert executor.clicks == ["vision_1"]
+    assert len(client.ground_calls) == 2 and client.ground_calls[0]["hint"] == "" and client.ground_calls[1]["hint"]
+    routes = [d for k, d in events if k == "route"]
+    assert routes and routes[-1]["route"].source == "vision"
+    assert runner.engine is not None and runner.engine.stats["miss"] == 1
+
+
 def test_speculative_runner_hits_and_finishes_task(tmp_path):
     steps = [PlanStep(1, "点击新建日程", action_hint="click"), PlanStep(2, "点击保存", action_hint="click")]
     plan = Plan(goal="建日程", steps=steps, done_rule={"type": "all", "checks": [{"type": "app", "value": "com.apple.iCal"}]})
