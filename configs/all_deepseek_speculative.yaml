@@ -1,0 +1,44 @@
+# 全 DeepSeek（VLLM）+ 超前推理滚动窗口（2–3 路并发预测）
+# 用法：
+#   .venv/bin/mcuaagent run "任务" -c configs/all_deepseek_speculative.yaml --dry-run
+#   .venv/bin/mcuaagent run "任务" -c configs/all_deepseek_speculative.yaml
+#   .venv/bin/mcuaagent gui -c configs/all_deepseek_speculative.yaml
+# 说明：先 `mcuaagent doctor -c configs/all_deepseek_speculative.yaml` 确认 DeepSeek 配置就绪。
+_base: default.yaml
+
+decision:
+  # 不再调用 VLX-Decide-2B；每一步决策/校验都由 DeepSeek 多模态对话模型完成
+  api: deepseek
+  model: deepseek-flash
+  image_max_side: 768
+  deepseek:
+    model: deepseek-flash
+    reasoning_effort: none
+    temperature: 0.0
+    max_tokens: 900
+    timeout_s: 60.0
+
+grid:
+  enabled: false
+  only_clicks: false
+
+speculation:
+  enabled: true
+  # 同时在飞的 DeepSeek 请求数（只允许 2 或 3）：
+  #   0 = 当前真实画面（带候选 id）；1..width-1 = 假设前面步骤已成功后的语义预测
+  width: 3
+  max_tokens: 600
+  wait_s: 20.0
+  # target_text 语义对齐到真实候选的最低分；未命中会取消窗口并从真实画面重启
+  match_threshold: 0.5
+  stream: true
+
+llm:
+  model: deepseek-flash
+  reasoning_effort: none
+  async_prefetch:
+    # 超前推理窗口已接管“提前发请求”，关闭原来的 pick/replan/write_text 后台预取，避免重复请求
+    enabled: false
+
+execution:
+  select_all_before_type: true

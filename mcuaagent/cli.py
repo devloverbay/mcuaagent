@@ -62,7 +62,16 @@ def cmd_doctor(args) -> int:
     _print(f"{BANNER} · doctor")
     _print(f"  Python {sys.version.split()[0]} · {platform.platform()} · config={cfg.path}")
     mock = bool(cfg.get("decision.mock", False))
-    _print(f"  2B 决策：{'MOCK（本地启发式，不调用真实 2B）' if mock else cfg.get('decision.url')}  api_key={'已配置' if cfg.get('decision.api_key') else '未配置'} timeout={cfg.get('decision.timeout_s')}s")
+    all_ds = str(cfg.get("decision.api", "")).lower() == "deepseek"
+    if mock:
+        _print("  决策模型：MOCK（本地启发式，不调用真实模型）")
+    elif all_ds:
+        spec_n = int(cfg.get("speculation.width", 3) or 3) if cfg.get("speculation.enabled") else 0
+        _print(f"  决策模型：全 DeepSeek（{cfg.get('decision.deepseek.model') or cfg.get('llm.model')}）"
+               f" · {'超前推理窗口×' + str(spec_n) if spec_n else '同步单步'}"
+               f"  api_key={'已配置' if (cfg.get('llm.api_key') or cfg.get('decision.deepseek.api_key')) else '未配置'}")
+    else:
+        _print(f"  2B 决策：{cfg.get('decision.url')}  api_key={'已配置' if cfg.get('decision.api_key') else '未配置'} timeout={cfg.get('decision.timeout_s')}s")
 
     from .permissions.manager import PermissionManager, format_permission_report
 
@@ -75,7 +84,15 @@ def cmd_doctor(args) -> int:
 
     _print("\n[服务连通性]")
     if mock:
-        _print("  ✓ 2B：mock 模式")
+        _print("  ✓ 决策模型：mock 模式")
+    elif all_ds:
+        try:
+            from .decision.deepseek_client import DeepSeekDecisionClient
+
+            ok, msg = DeepSeekDecisionClient(cfg).tcp_reachable()
+            _print(f"  {'✓' if ok else '✗'} DeepSeek API TCP：{msg}")
+        except Exception as e:
+            _print(f"  ✗ DeepSeek 检查异常: {e}")
     else:
         try:
             from .decision.client_2b import DecisionClient
@@ -234,7 +251,13 @@ def cmd_run(args) -> int:
         cfg.set("safety.confirm_mode", "ask")
     on_event = _event_printer(verbose=bool(args.verbose))
     _print(f"{BANNER} · run{' (dry-run)' if args.dry_run else ''} · task：{args.task}")
-    mode = "MOCK 2B" if cfg.get("decision.mock") else f"2B @ {cfg.get('decision.url')}"
+    if cfg.get("decision.mock"):
+        mode = "MOCK 2B"
+    elif str(cfg.get("decision.api", "")).lower() == "deepseek":
+        spec_n = int(cfg.get("speculation.width", 3) or 3) if cfg.get("speculation.enabled") else 0
+        mode = f"DeepSeek 决策 @ {cfg.get('llm.base_url')}" + (f" · 超前推理窗口×{spec_n}" if spec_n else " · 同步")
+    else:
+        mode = f"2B @ {cfg.get('decision.url')}"
     llm = f"LLM {cfg.get('llm.model')} @ {cfg.get('llm.base_url')}" if (cfg.get("llm.base_url") and cfg.get("llm.model")) else "LLM 未配置（启发式 plan / 无兜底）"
     _print(f"  {mode} · {llm} · max_steps={cfg.get('runtime.max_steps')} max_fallback={cfg.get('runtime.max_fallback')}\n")
     try:

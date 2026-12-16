@@ -31,6 +31,23 @@ cp .env.example .env        # 填入已部署的 2B 与 LLM 地址（见下）
 
 真实 `.env` 已配置：决策模型 **OmAI Decide API · `VLX-Decide-1.0-27B`**（`https://api.om-agent.cn/os/v1/chat/decisions`，`MCUAAGENT_DECISION_API=decide`；旧 `/v1/systemone` 以 `legacy` 兼容保留）与规划 LLM **DeepSeek V4.1 Flash**（`https://api.deepseek.com/v1`，`deepseek-flash`）。其他关键项：`MCUAAGENT_ALLOWED_CONTACTS`（发消息白名单，未配置则发送类动作全部拦截）。不接真实服务时可用 `--mock --no-llm` 走通本地流程。详见 [docs/04-本地端使用说明.md](./docs/04-本地端使用说明.md)。
 
+### 全 DeepSeek + 超前推理（实验分支 `feat/all-deepseek-speculative`）
+
+不再调用 VLX-Decide-2B：每步选择、校验（noul）与规划都由 **DeepSeek V4.1 Flash 多模态**（`decision.api: deepseek`）完成；并启用 2–3 路滚动超前推理：
+
+```bash
+mcuaagent doctor -c configs/all_deepseek_speculative.yaml
+mcuaagent run "任务" -c configs/all_deepseek_speculative.yaml --dry-run
+mcuaagent run "任务" -c configs/all_deepseek_speculative.yaml
+mcuaagent gui -c configs/all_deepseek_speculative.yaml
+```
+
+- **`mcuaagent/runtime/speculation.py`**：维护 `speculation.width`（2 或 3）个同时在飞的 DeepSeek 请求。请求 0 带真实截图与候选 id；请求 1/2 被告知「前一步/前两步已执行成功」，用 SSE 流式返回后续步骤的语义预测（`target_text` / `shortcut` / `text` / `expect`），事件流写入 trace 的 `spec_events.json`。
+- **`mcuaagent/runtime/speculative_runner.py`**：真实执行仍严格串行且每个动作都过 SafetyGuard 与真实屏幕校验。到达下一步时，把已就绪的语义预测对齐到真实候选（`reconcile_prediction`）：命中则直接执行（不等新模型调用）；未命中则取消旧窗口、从真实画面重启窗口，必要时退回同步 DeepSeek 决策。
+- **`mcuaagent/decision/deepseek_client.py`**：OpenAI 兼容的多模态决策客户端，实现 `decide / decide_merged / noul / complete_json(stream)`。
+- 配置见 `configs/all_deepseek_speculative.yaml`（`width: 3`、`image_max_side: 768`、`llm.reasoning_effort: none`、关闭网格与旧异步预取）。
+- 注意：超前预测可能打不中真实新画面（例如自绘/弹窗界面），未命中会自动重启；该分支为实验特性，默认 `configs/default.yaml` 仍走 VLX 决策路径。
+
 ## 一页纸要点
 
 | 维度 | 结论 |

@@ -6,12 +6,14 @@ from typing import Callable, Optional
 
 from .candidates.builder import CandidateBuilder
 from .decision.client_2b import DecisionClient
+from .decision.deepseek_client import DeepSeekDecisionClient
 from .decision.mock import MockDecisionClient
 from .decision.planner_llm import LLMPlanner
 from .decision.router import DecisionRouter
 from .exec.executor import ActionExecutor
 from .obs.observer import Observer
 from .runtime.orchestrator import Orchestrator
+from .runtime.speculative_runner import SpeculativeRunner
 from .safety.guard import SafetyGuard
 from .verify.rules import RuleEngine
 from .verify.verifier import NoulVerifier, Verifier
@@ -44,7 +46,13 @@ def build_agent(
     should_stop: Optional[Callable[[], bool]] = None,
 ) -> AgentBundle:
     use_mock = bool(cfg.get("decision.mock", False)) if mock is None else bool(mock)
-    client = MockDecisionClient() if use_mock else DecisionClient(cfg)
+    api = str(cfg.get("decision.api", "decide") or "decide").strip().lower()
+    if use_mock:
+        client = MockDecisionClient()
+    elif api == "deepseek":
+        client = DeepSeekDecisionClient(cfg)
+    else:
+        client = DecisionClient(cfg)
     planner = planner or LLMPlanner(cfg)
     observer = observer or Observer(cfg)
     router = DecisionRouter(cfg, client, planner)
@@ -54,20 +62,28 @@ def build_agent(
     noul_verifier = NoulVerifier(client, cfg)
     verifier = Verifier(cfg, rule_engine, noul_verifier)
     builder = CandidateBuilder(cfg)
-    orchestrator = Orchestrator(
-        cfg,
-        observer=observer,
-        router=router,
-        planner=planner,
-        executor=executor,
-        verifier=verifier,
-        rule_engine=rule_engine,
-        safety=safety,
-        builder=builder,
-        on_event=on_event,
-        runs_dir=runs_dir,
-        should_stop=should_stop,
-    )
+    if bool(cfg.get("speculation.enabled", False)) and callable(getattr(client, "complete_json", None)):
+        # 全 DeepSeek + 2–3 路超前推理滚动窗口（替代阻塞式单步决策主循环）
+        orchestrator = SpeculativeRunner(
+            cfg, observer=observer, planner=planner, executor=executor, verifier=verifier,
+            rule_engine=rule_engine, safety=safety, builder=builder, client=client,
+            on_event=on_event, runs_dir=runs_dir, should_stop=should_stop,
+        )
+    else:
+        orchestrator = Orchestrator(
+            cfg,
+            observer=observer,
+            router=router,
+            planner=planner,
+            executor=executor,
+            verifier=verifier,
+            rule_engine=rule_engine,
+            safety=safety,
+            builder=builder,
+            on_event=on_event,
+            runs_dir=runs_dir,
+            should_stop=should_stop,
+        )
     return AgentBundle(
         cfg=cfg, observer=observer, client=client, planner=planner, router=router, safety=safety,
         executor=executor, rule_engine=rule_engine, verifier=verifier, builder=builder, orchestrator=orchestrator,
