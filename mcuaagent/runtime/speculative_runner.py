@@ -14,6 +14,7 @@ and restart the window from the real observation.
 """
 from __future__ import annotations
 
+import copy
 import json
 import random
 import time
@@ -81,8 +82,10 @@ class SpeculativeRunner:
         self.fast_strong_pass = bool(get("verify.fast_strong_pass", True))
         self.spec_enabled = bool(get("speculation.enabled", False))
         self.match_threshold = float(get("speculation.match_threshold", 0.5) or 0.5)
+        self.require_spec_noul_agree = bool(get("speculation.require_noul_agree", True))
         self.history_for_llm = int(get("runtime.history_for_llm", 4))
         self.done_threshold = float(get("thresholds.done", 0.7))
+        self.verify_threshold = float(cfg.thresholds.get("verify", 0.6)) if hasattr(cfg, "thresholds") else float(get("thresholds.verify", 0.6))
         self.trace: Optional[TraceWriter] = None
         self.engine: Optional[SpeculativeEngine] = None
         self._last_spec_emit = 0.0
@@ -187,6 +190,13 @@ class SpeculativeRunner:
         # keep the original objective completion rule
         if plan.done_rule:
             new_plan.done_rule = plan.done_rule
+        # Avoid burning the whole step budget on an identical replan loop when the model gives no new approach.
+        def _sig(p: Plan) -> str:
+            return json.dumps({"steps": [s.to_dict() for s in (p.steps or [])], "done_rule": p.done_rule or {}},
+                              ensure_ascii=False, sort_keys=True)
+        if _sig(new_plan) == _sig(plan):
+            self._note("  [spec] 重规划结果与当前计划相同，判定无法继续推进")
+            return None
         new_plan.version = int(getattr(plan, "version", 0) or 0) + 1
         new_plan.cursor = 0
         self.trace.save_json(f"plan_v{new_plan.version}.json", new_plan.to_dict())
@@ -268,6 +278,7 @@ class SpeculativeRunner:
             obs = self._observe("initial", 0, "initial")
             if obs is None or getattr(obs, "screenshot", None) is None:
                 return self._finish(result, "FAILED", detail="观测失败", reason="初始观测失败", attribution="OBS_ERROR")
+            obs0 = obs  # direct open_app step 1 can reuse this as its "before" observation (saves one full obs)
             t_plan = time.perf_counter()
             plan = self.planner.plan(task, summarize_obs(obs))
             self.timings["plan_ms"] = int((time.perf_counter() - t_plan) * 1000)
@@ -311,7 +322,7 @@ class SpeculativeRunner:
 
                 # ---- direct open_app: no decision model needed; look-ahead window is still kept warm
                 if step.action_hint == "open_app" and step.app_target:
-                    obs_before = next_obs or self._observe("before", steps_used, prefix + "_before")
+                    obs_before = next_obs or (obs0 if steps_used == 1 else None) or self._observe("before", steps_used, prefix + "_before")
                     next_obs = None
                     action = self.executor.open_app(step.app_target, step, plan, obs_before)
                     self.timings["action_ms"] += int(action.latency_ms or 0)
@@ -430,6 +441,21 @@ class SpeculativeRunner:
                     step=step, plan=plan, before=before_for_verify, after=after, action=final_action,
                     candidate=cand, typed_text=typed_text, sent=sent,
                 )
+                # Speculative / predicted clicks: if noul was asked and strongly disagrees (e.g. rule says
+                # state_changed PASS while the model sees the same wrong screen), do not trust rule_first alone.
+                if (
+                    verification.passed and self.require_spec_noul_agree and str(source).startswith("speculative")
+                    and cand.source != "key" and not sent and not typed_text
+                    and verification.noul_score is not None
+                    and float(verification.noul_score) < self.verify_threshold
+                ):
+                    verification = copy.copy(verification)
+                    verification.passed = False
+                    verification.noul_dissent = True
+                    verification.reason = (
+                        f"{verification.reason}；超前推理点击 noul={float(verification.noul_score):.2f} "
+                        f"< θ_verify={self.verify_threshold:.2f}，判失败"
+                    )
                 self.timings["verify_ms"] += int((time.perf_counter() - t_ver) * 1000)
                 self._emit("verify", step=steps_used, retry=retry, verification=verification)
                 self.trace.save_json(prefix + "_verification.json", verification.to_dict())

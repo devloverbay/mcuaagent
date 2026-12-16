@@ -32,6 +32,19 @@ speculation:
   # target_text 语义对齐到真实候选的最低分；未命中会取消窗口并从真实画面重启
   match_threshold: 0.5
   stream: true
+  # 超前推理点击若问了 noul 且 noul 明显不认可（< θ_verify），不按 rule_first 放行，判失败后重试/重规划
+  require_noul_agree: true
+
+verify:
+  # 点击后等待比默认 220/500ms 更短；配合 noul 不认可判失败，降低误放行与等待
+  settle_ms: 120
+  stable_poll_ms: 80
+  stable_max_ms: 250
+  noul_policy: rule_first
+
+ocr:
+  # 全 DeepSeek 模式下每步观测都可能有 OCR，fast 档降低图像预处理/识别耗时
+  recognition_level: fast
 
 llm:
   model: deepseek-flash
