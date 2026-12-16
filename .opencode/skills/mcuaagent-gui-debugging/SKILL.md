@@ -1,0 +1,138 @@
+---
+name: mcuaagent-gui-debugging
+description: Debug and operate the MCUAAgent macOS GUI agent (all-DeepSeek multimodal mode, 2–3 request speculative look-ahead pipeline, config profiles, trace analysis). Use when MCUAAgent GUI runs the wrong config, clicks/typing fail, Calendar/Notes/Chrome tasks false-succeed or loop, prediction misses/rollback need checking, or when adding/fixing GUI automation behaviors in this repo.
+license: MIT
+---
+
+# MCUAAgent GUI debugging playbook
+
+MCUAAgent (`/Users/apple/InnoPt/LLMandVLXcua`) is a macOS GUI agent. This skill captures
+real failure modes fixed during the all-DeepSeek + speculative look-ahead work
+(branch `feat/all-deepseek-speculative`). Apply these checks first before hunting elsewhere.
+
+## 0. Golden rules
+
+1. **Config profile beats shell env**: users often paste `VAR=... \` lines that never reach the
+   process. Always launch CLI/GUI with `-c configs/<profile>.yaml`, then verify the active config
+   in the new run's `task.json`.
+2. **Trace is truth**: `runs/<timestamp>_<task>/task.json` → `config`; `step_*_route.json`,
+   `step_*_action*.json`, `step_*_verification.json`, `spec_events.json`, `timings.json`,
+   `final.json`. Read these before theorizing from GUI log text.
+3. **SafetyGuard blocks message sends by default**: `type_and_send`/`send` + Return requires
+   `MCUAAGENT_ALLOWED_CONTACTS` and a whitelisted chat title. Never lower safety to "fix" a timeout;
+   use `type_and_enter` for non-message Enter (see §4).
+4. **Speculation never bypasses real verification**: predictions only pick candidates; actions are
+   still serial, SafetyGuard-checked, and verified after `observe_after`. On any prediction or
+   verification failure, roll back the look-ahead window and recover with a single sync API call.
+
+## 1. Which config/profile is running?
+
+| Profile | Mechanism |
+| --- | --- |
+| `configs/default.yaml` | default: VLX Decide API + grid-only clicks (`grid.enabled: true`, `only_clicks: true`) |
+| `configs/local_cuda_2b.yaml` | local/CUDA VLX-Decide-2B via `legacy /v1/systemone`, `image_max_side: 768`, grid off |
+| `configs/all_deepseek_speculative.yaml` | all-DeepSeek multimodal (`decision.api: deepseek`) + 2–3 request look-ahead speculation |
+
+```bash
+.venv/bin/mcuaagent doctor -c configs/all_deepseek_speculative.yaml
+.venv/bin/mcuaagent run "任务" -c configs/all_deepseek_speculative.yaml --dry-run
+.venv/bin/mcuaagent run "任务" -c configs/all_deepseek_speculative.yaml
+.venv/bin/mcuaagent gui -c configs/all_deepseek_speculative.yaml
+```
+
+- Runner started with a stale config after killing/restarting: old GUI processes can keep running;
+  check `ps aux | grep mcuaagent`, kill your own old GUI, relaunch with `-c`.
+- Local overrides (endpoints, keys) live in ignored `.env`; profiles must never hardcode private
+  tunnel URLs or tokens.
+- Overlay profiles use `_base: default.yaml`; explicit keys in a `_base` profile beat `.env` values,
+  while real shell env still wins. `MCUAAGENT_DECISION_IMAGE_MAX_SIDE` etc. are supported overrides.
+
+## 2. Symptom → root cause checklist
+
+| Symptom | Likely cause / fix |
+| --- | --- |
+| GUI header says `2B @ api.om-agent.cn` even with DeepSeek profile | Old GUI binary or stale header; check `task.json config.decision.api`. Controller header now shows `DeepSeek 决策 · 超前推理窗口×N`. Restart GUI with `-c`. |
+| Nothing happens after typing URL / title then Enter | Planner marked step `type_and_send`; SafetyGuard blocked Return with `send_no_whitelist`. Fix: planner must use `type_and_enter` for URL/search/calendar/notes; only chat/mail uses `type_and_send`/`send`. Trace: `step_*_action_final.json` (`safety_rule: send_no_whitelist`). |
+| Log only shows first action, hides type/Enter failure | Runner must emit full chain `actions=[action, final_action]`; verify `step_*_action_final.json`. |
+| False SUCCESS mid-plan (`done=0.98`, steps 4/8) | Never accept noul `done` until `plan.is_finished()` (completion-check phase); ignore early done in `DecisionRouter._noul_done_allowed` and note "忽略2B done". |
+| Calendar/quick popover says no candidate controls, OCR off | Popover is not in Calendar AX tree; menu-bar `AXMenuBarItem`s were counted as interactive and suppressed OCR. Observer now excludes `AXMenuBar*`/`AXMenuItem` from sparse count; candidate builder demotes menu-bar items unless instruction mentions 菜单/退出/偏好设置/全屏. |
+| Typed text appends to leftover text (e.g. `回学校早八`) | Focused field had old content; enable `execution.select_all_before_type: true` (presses ⌘A before paste) in the profile. |
+| Model picks menu bar "编辑/日历", ignores window buttons | Demote AXMenuBarItem/AXMenuItem score by 0.28 when no menu intent; prefer AX/OCR window controls. |
+| Prediction misses (`target_miss:0.00`) / repeated replans / timeout | Cancel look-ahead window immediately; solve the problematic step with ONE synchronous grounded DeepSeek call; only after it verifies resume prediction for next step. Guard identical replans and stop to avoid burning `max_steps`. |
+| Speculative click passed by rule `state_changed` but noul≈0 | Require noul agreement for speculative clicks (`speculation.require_noul_agree`): if `noul_score` exists and `< θ_verify` (0.6), mark failed and rollback/retry. |
+| Long multi-app task hit rate drops / 50s+ | Normal: misses invalidate the window; keep `width=3` only for ≥5 predictable steps, split monolithic tasks, inspect `spec stat` `hit/miss/cancelled` in `timings.json` / `[finish] breakdown`. |
+| Heavy obs/OCR/verify time | Tune profile: `ocr.recognition_level: fast`, `verify.settle_ms: 120`, `stable_max_ms: 250`, `stable_poll_ms: 80`; reuse initial obs for direct `open_app` step 1; noul remains serial (~1s) unless merged/speculated. |
+| Local MPS 2B very slow (13s full screen) | Vision tokens scale with pixels; 768px ~3s, 448px ~1.3s; use CUDA/LAN 2B or `image_max_side: 768`. Never grid-click legacy 2B: legacy bbox is `[x,y,w,h]`, local model expects `[x1,y1,x2,y2]`. |
+
+## 3. All-DeepSeek + speculative architecture (what is implemented)
+
+- `mcuaagent/decision/deepseek_client.py`: DeepSeek Flash multimodal `decide / decide_merged / noul`
+  and `complete_json` SSE streaming; `reasoning_effort: none` is fast (~0.5–1.2s at 768px).
+- `mcuaagent/runtime/speculation.py`: `SpeculativeEngine` with `width` 2 or 3 in-flight requests.
+  Worker 0 sees real marks image + candidate ids; workers 1..W-1 are told previous steps succeeded and
+  predict semantic `target_text / shortcut / text / expect`. Events: `start / delta / ready /
+  reconciled`; `spec_events.json` holds the stream. `reconcile_prediction()` maps predictions to
+  real candidates by id, shortcut, or text similarity.
+- `mcuaagent/runtime/speculative_runner.py`: Serial real execution + look-ahead window.
+  - Hit → execute without new model call.
+  - Prediction miss/timeout/error → cancel whole window, one synchronous DeepSeek `decide` solves
+    the current step; after verification passes, start fresh window for next step.
+  - Verification fail → rollback specs from next step (`_rollback_speculation`), enter
+    `force_sync_step` so retries of this step use single sync calls; replan after max retry; identical
+    replan stops. `spec_rollback` / `spec_sync_fallback` trace events.
+  - Never execute speculative future actions optimistically; a wrong click cannot be undone in general.
+- Enable only via profile `configs/all_deepseek_speculative.yaml` (`speculation.enabled: true`,
+  `decision.api: deepseek`, grid off).
+
+## 4. Planner / Safety / Executor invariants
+
+- `PlanStep.action_hint` values: `click`, `open_app`, `type_and_enter`, `type_and_send`, `send`.
+  - `click` + `need_text=true`: click field, type text, do NOT press Enter.
+  - `type_and_enter`: click field, type, press Return (address bar, search, calendar title, notes);
+    SafetyGuard's send whitelist does NOT apply.
+  - `type_and_send` / `send`: chat/email only; Return goes through `check_send` whitelist + rate
+    limit. Never mark URL/search/calendar fields with these.
+- Runner/Orchestrator must press Return for `type_and_enter` too; emit all sub-actions.
+- After every action: `observe_after` → `verifier.verify` → if failed rollback specs and retry
+  (`max_retry`) → replan. `rule_first` still allows weak state_changed PASS, so speculative click
+  requires noul agreement when noul is present.
+- OCR sparse trigger excludes Dock and menu bar roles; candidate builder demotes menu bar items
+  unless instruction contains `菜单 / menu / 退出 / 偏好设置 / 关于本机 / 全屏`.
+- Text entry: `execution.select_all_before_type: true` presses ⌘A before paste to replace leftovers.
+
+## 5. Debug commands / evidence collection
+
+```bash
+# active config of last run
+.venv/bin/python - <<'EOF'
+import json,glob,os
+d=sorted(glob.glob('runs/2026*'))[-1]
+j=json.load(open(d+'/task.json'))['config']
+print(os.path.basename(d), j['decision'].get('api'), j['decision'].get('model'),
+      'grid=',j['grid'].get('enabled'), 'spec=',j.get('speculation',{}).get('enabled'))
+EOF
+
+# action chain + verification + spec stats
+cat runs/<run>/timings.json
+grep -n 'spec_rollback\|spec_sync_fallback\|忽略2B done' runs/<run>/events.jsonl
+
+# tests
+.venv/bin/pytest -q tests/test_speculative.py tests/test_safety.py tests/test_router.py
+```
+
+- GUI logs are written to the nohup log path used at launch
+  (`/private/var/folders/.../T/opencode/mcuaagent_gui_speculative.log`); inspect `ps` for the PID
+  and `task.json` for real config.
+- Real DeepSeek single-call check: call `DeepSeekDecisionClient.decide()` on a saved
+  `step_*_before.png` + `candidates.json`; expect ~1s and valid JSON choice. Never use production
+  secrets in tests or commit `.env`.
+- After code changes to a running GUI: kill the old PID you launched, relaunch
+  `.venv/bin/mcuaagent gui -c configs/all_deepseek_speculative.yaml`, verify OS window via
+  `osascript ... System Events` if needed. Commit/push branch only after `pytest -q` passes.
+
+## 6. When to split / stop
+
+- Do not run monolithic multi-app tasks blindly if hit rate low; split into smaller tasks
+  (Chrome URL first, Calendar event, Notes text) to isolate candidate generation issues.
+- If repeated replans return the same plan, stop (guard) rather than increasing `max_steps`.
+- Do not lower SafetyGuard or auto-approve sends to make tests pass; ask user for whitelist contacts.

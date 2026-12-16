@@ -232,7 +232,14 @@ class SpeculativeRunner:
         candidates: list[Candidate], marks, marks_url: str, history: list[dict], trace_prefix: str,
         force_restart: bool,
     ) -> tuple[Optional[Candidate], Optional[Decision], str, bool]:
-        """Return (candidate, decision, source, need_restart_for_next)."""
+        """Return (candidate, decision, source, need_restart_for_next).
+
+        Policy (per user requirement): if the look-ahead prediction fails to reconcile with the real
+        candidates (or times out / errors), do NOT launch another speculative window. Cancel the whole
+        window immediately and solve THIS problematic step with ONE synchronous grounded DeepSeek
+        request; only after this step verifies successfully do we start a fresh look-ahead window for
+        the next step(s).
+        """
         state = {"app": obs.app_bundle or obs.app_name, "window": obs.window.title if obs.window else "", "step": step_no}
         need_restart_next = False
         if self.spec_enabled and self.engine is not None:
@@ -252,34 +259,34 @@ class SpeculativeRunner:
                                  latency_ms=0, raw_excerpt=f"(speculation hit {how}: {pred.reason})", raw=pred.raw)
                     return c, d, "speculative", False
                 self.engine.record_miss(cursor, f"{how}; {pred.error or pred.target_text[:30]}")
+                miss_how = how
             else:
                 self.engine.record_miss(cursor, "timeout_or_missing")
-            # Miss: cancel the stale look-ahead window and restart from this real observation, then wait
-            # for the fresh grounded prediction (includes real candidates).
-            force_restart = True
-            self.engine.ensure(
-                task=task, plan=plan, history=history[-self.history_for_llm:], obs_summary=summarize_obs(obs),
-                cursor=cursor, candidates=candidates, image_data_url=marks_url, force_restart=True,
-            )
-            t_wait = time.perf_counter()
-            pred2 = self.engine.wait(cursor, timeout=float(self.cfg.get("speculation.wait_s", 20.0) or 20.0))
-            self.timings["spec_wait_ms"] += int((time.perf_counter() - t_wait) * 1000)
-            if pred2 is not None:
-                self.trace.save_json(f"{trace_prefix}_spec_retry.json", pred2.to_dict())
-                c2, how2 = reconcile_prediction(pred2, candidates, threshold=self.match_threshold)
-                if c2 is not None:
-                    self.engine.record_hit(cursor, "restarted:" + how2)
-                    d = Decision(choice=c2.id, p_none=0.0, confidence=max(0.5, pred2.confidence), done=0.0,
-                                 latency_ms=0, raw_excerpt=f"(speculation restarted hit {how2}: {pred2.reason})", raw=pred2.raw)
-                    return c2, d, "speculative_restart", False
-                self.engine.record_miss(cursor, f"restart:{how2}")
-            # Still not usable: synchronous DeepSeek grounded call; speculation window will restart next step
+                miss_how = "timeout_or_missing"
+            # prediction failed -> cancel the whole look-ahead window, solve this step with ONE synchronous call
+            self.engine.cancel_from(cursor)
             need_restart_next = True
+            self._note(f"  [spec] step#{cursor + 1} 预测失败（{miss_how}）→ 取消超前窗口，改用单次同步 DeepSeek 请求解决当前步骤；解决后再恢复下一步预测")
+            if self.trace is not None:
+                self.trace.event("spec_sync_fallback", step_index=cursor, reason=str(miss_how)[:120])
         d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix)
         valid = {c.id: c for c in candidates}
         if d.error or d.choice not in valid:
             return None, d, "deepseek", need_restart_next
         return valid[d.choice], d, "deepseek", need_restart_next
+
+    def _sync_choose(self, *, obs: Observation, candidates: list[Candidate], marks, step: PlanStep, step_no: int,
+                     plan: Plan, trace_prefix: str, cursor: int) -> tuple[Optional[Candidate], Optional[Decision]]:
+        """Solve the current (problematic / retrying) step with a single synchronous DeepSeek request."""
+        if self.engine is not None:
+            self.engine.cancel_from(cursor)
+        self._note(f"  [spec] step#{cursor + 1} 使用单 API 同步请求解决当前步骤（暂停下一步超前预测）")
+        state = {"app": obs.app_bundle or obs.app_name, "window": obs.window.title if obs.window else "", "step": step_no}
+        d = self._sync_decide(obs, candidates, marks, step, state, plan, step_no, trace_prefix)
+        valid = {c.id: c for c in candidates}
+        if d.error or d.choice not in valid:
+            return None, d
+        return valid[d.choice], d
 
     # ------------------------------------------------------------------ run
     def run(self, task: str) -> TaskResult:
@@ -304,6 +311,9 @@ class SpeculativeRunner:
             history: list[dict] = []
             next_obs: Optional[Observation] = None   # verified post-action observation reused as next before-obs
             force_restart = True
+            # True = current step is in "problem recovery" mode: no look-ahead window, one synchronous DeepSeek
+            # call per attempt until this step verifies; cleared after success so next-step prediction resumes.
+            force_sync_step = False
             while steps_used <= self.max_steps:
                 if self._stop():
                     return self._finish(result, "ABORTED", detail="用户停止", reason="stopped by user", attribution="ABORTED", steps_used=steps_used)
@@ -359,7 +369,7 @@ class SpeculativeRunner:
                             if new_plan is None:
                                 return self._finish(result, "FAILED", detail="打开应用失败", reason=verification.reason,
                                                     attribution="EXEC_FAIL", steps_used=steps_used)
-                            plan, retry, next_obs, force_restart = new_plan, 0, None, True
+                            plan, retry, next_obs, force_restart, force_sync_step = new_plan, 0, None, True, True
                         else:
                             next_obs = None
                         continue
@@ -371,7 +381,10 @@ class SpeculativeRunner:
                                             reason="rule_done satisfied after action", steps_used=steps_used, done_source="rule")
                     plan.advance()
                     next_obs = after
-                    # keep the look-ahead window warm for the next real step
+                    # direct step resolved: resume fresh look-ahead predictions for the next step
+                    if force_sync_step:
+                        force_restart = True
+                        force_sync_step = False
                     if self.engine is not None:
                         ncursor = int(plan.cursor)
                         if ncursor < len(plan.steps):
@@ -396,18 +409,32 @@ class SpeculativeRunner:
                 self._emit("preview", image=marks, step=steps_used, caption=f"step {steps_used} · 候选 {len(candidates)} 个 · {step.instruction[:36]}")
                 marks_url = data_url_from_pil(marks, max_side=self.image_max_side)
 
-                cand, dec, source, need_restart_next = self._choose_candidate(
-                    task=task, plan=plan, step=step, step_no=steps_used, cursor=cursor, obs=obs, candidates=candidates,
-                    marks=marks, marks_url=marks_url, history=history, trace_prefix=prefix, force_restart=force_restart,
-                )
-                force_restart = need_restart_next
+                if force_sync_step and self.engine is not None:
+                    # previous prediction failed / verification failed: solve THIS step with one synchronous call,
+                    # no speculative window launched until this step is verified successfully.
+                    cand, dec = self._sync_choose(
+                        obs=obs, candidates=candidates, marks=marks, step=step, step_no=steps_used,
+                        plan=plan, trace_prefix=prefix, cursor=cursor,
+                    )
+                    source, need_restart_next = "deepseek_sync", True
+                else:
+                    cand, dec, source, need_restart_next = self._choose_candidate(
+                        task=task, plan=plan, step=step, step_no=steps_used, cursor=cursor, obs=obs, candidates=candidates,
+                        marks=marks, marks_url=marks_url, history=history, trace_prefix=prefix, force_restart=force_restart,
+                    )
+                used_sync = source.startswith("deepseek")
+                force_restart = bool(need_restart_next or used_sync)
+                if used_sync:
+                    force_sync_step = True  # stays in sync mode until this step passes verification
                 if cand is None:
                     # DeepSeek could not pick a valid candidate: replan from the real screen
                     why = dec.error if dec is not None and dec.error else f"DeepSeek 决策无效：{getattr(dec, 'choice', '?')}"
+                    if self.engine is not None:
+                        self.engine.cancel_from(cursor)
                     new_plan = self._replan(plan, task, obs, history, why)
                     if new_plan is None:
                         return self._finish(result, "FAILED", detail="决策失败", reason=why, attribution="DECISION_WRONG", steps_used=steps_used)
-                    plan, retry, next_obs, force_restart = new_plan, 0, None, True
+                    plan, retry, next_obs, force_restart, force_sync_step = new_plan, 0, None, True, True
                     continue
                 route = type("R", (), {"kind": "choice", "source": source, "choice": cand.id, "decision": dec,
                                        "reason": f"超前推理命中（{source}）" if source.startswith("speculative") else "全 DeepSeek 同步决策",
@@ -484,16 +511,17 @@ class SpeculativeRunner:
                                             reason="rule_done satisfied after action", steps_used=steps_used, done_source="rule")
                     plan.advance()
                     next_obs = after
+                    # Step solved (speculative hit or sync recovery): resume look-ahead predictions for next step.
+                    force_sync_step = False
                     if self.engine is not None:
                         ncursor = int(plan.cursor)
                         if ncursor < len(plan.steps):
                             ns = plan.steps[ncursor]
-                            if ns.action_hint == "open_app" and ns.app_target:
-                                # look-ahead can still be started now; next iteration handles direct open_app
-                                pass
                             ncan = self.builder.build(after, ns.instruction) if after is not None and after.screenshot is not None else []
                             nm = render_marks(after.screenshot, ncan) if after is not None and after.screenshot is not None else None
                             nurl = data_url_from_pil(nm, max_side=self.image_max_side) if nm is not None else ""
+                            if used_sync:
+                                force_restart = True  # cancelled during sync recovery -> start fresh window from real obs
                             self.engine.ensure(task=task, plan=plan, history=history[-self.history_for_llm:], obs_summary=summarize_obs(after),
                                                cursor=ncursor, candidates=ncan, image_data_url=nurl, force_restart=force_restart)
                             force_restart = False  # fresh window was already started from the real post-action observation
@@ -502,6 +530,7 @@ class SpeculativeRunner:
                 # verification failed -> retry same step or replan; invalidate speculative future steps right now
                 retry += 1
                 force_restart = True
+                force_sync_step = True  # next attempt uses a single synchronous DeepSeek request, not predictions
                 self._rollback_speculation(cursor + 1, f"步骤校验失败: {(verification.reason or '')[:80]}")
                 if retry > self.max_retry:
                     new_plan = self._replan(plan, task, after or obs, history, f"步骤「{step.instruction}」校验失败：{verification.reason}")
@@ -509,7 +538,7 @@ class SpeculativeRunner:
                         attribution = "VERIFY_WRONG" if verification.rule.status == "FAIL" else "EXEC_FAIL"
                         return self._finish(result, "FAILED", detail="子目标校验未通过", reason=verification.reason,
                                             attribution=attribution, steps_used=steps_used)
-                    plan, retry, next_obs, force_restart = new_plan, 0, None, True
+                    plan, retry, next_obs, force_restart, force_sync_step = new_plan, 0, None, True, True
                 else:
                     next_obs = None
             return self._finish(result, "FAILED", detail="超过最大步数", reason=f"steps_used > max_steps={self.max_steps}",

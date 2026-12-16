@@ -271,6 +271,64 @@ class _FakeDeepSeekClient:
         return 0.95, 1, ""
 
 
+class _FakeDeepSeekClientWithMiss(_FakeDeepSeekClient):
+    """Semantic prediction for step 2 is wrong -> runner must cancel window, solve via ONE sync call,
+    then resume predictions for step 3."""
+
+    def __init__(self):
+        super().__init__()
+        self.decide_calls = []
+
+    def complete_json(self, messages, on_event=None, max_tokens=None):
+        idx = _marked_step(messages)
+        content = messages[-1]["content"]
+        text = content if isinstance(content, str) else content[0]["text"]
+        self.calls.append(idx)
+        if on_event:
+            on_event({"type": "content_delta", "delta": "{"})
+        if "可填 candidate_id" in text:
+            line = next(l for l in text.splitlines() if "<-- 你负责预测这一步" in l)
+            if "完成" in line:
+                return {"candidate_id": "ax_3", "confidence": 0.9, "reason": "grounded step3"}
+            return {"candidate_id": "ax_1", "confidence": 0.9, "reason": "grounded step1"}
+        return {"action_type": "click", "target_text": "完全不存在的按钮", "confidence": 0.8, "reason": "wrong lookahead"}
+
+    def decide(self, image_data_url, candidates, instruction, state, done_instruction, rng=None):
+        self.decide_calls.append({"instruction": instruction, "ids": [c.id for c in candidates]})
+        return Decision(choice="ax_2", p_none=0.0, confidence=0.9, done=0.0, latency_ms=1, raw_excerpt="(sync fallback)")
+
+
+def test_speculative_runner_miss_uses_one_sync_call_then_resumes_prediction(tmp_path):
+    steps = [
+        PlanStep(1, "点击新建日程", action_hint="click"),
+        PlanStep(2, "点击保存", action_hint="click"),
+        PlanStep(3, "点击完成", action_hint="click"),
+    ]
+    plan = Plan(goal="三步任务", steps=steps, done_rule={"type": "all", "checks": [{"type": "app", "value": "com.apple.iCal"}]})
+    cands = _cands() + [make_candidate("ax_3", "完成", point_norm=(500, 100), bbox_norm=(480, 80, 40, 20))]
+    obs = make_obs(phase="before", title="日历", screenshot=make_image(size=(400, 300)))
+    cfg = make_cfg(speculation__enabled=True, speculation__width=2, speculation__wait_s=3.0, speculation__match_threshold=0.5,
+                   runtime__max_steps=8, verify__fast_strong_pass=False)
+    client = _FakeDeepSeekClientWithMiss()
+    executor = _FakeExecutor()
+    runner = SpeculativeRunner(
+        cfg, observer=_FakeObserver(obs), planner=_FakePlanner(plan), executor=executor, verifier=_FakeVerifier(),
+        rule_engine=_FakeRuleEngine(), safety=_FakeSafety(), builder=_FakeBuilder(cands), client=client,
+        on_event=lambda k, d: None, runs_dir=str(tmp_path),
+    )
+    result = runner.run("三步任务")
+    assert result.status == "SUCCESS"
+    # step1 speculative hit ax_1; step2 prediction miss -> ONE sync DeepSeek call picks ax_2;
+    # after step2 verifies, fresh look-ahead window starts for step3 and hits ax_3 without another sync call.
+    assert executor.clicks == ["ax_1", "ax_2", "ax_3"]
+    assert len(client.decide_calls) == 1 and client.decide_calls[0]["instruction"] == "点击保存"
+    assert runner.engine is not None
+    st = runner.engine.stats
+    assert st["hit"] == 2 and st["miss"] == 1
+    # step 3 is predicted by a fresh grounded window started only after step 2 was solved
+    assert 2 in client.calls
+
+
 def test_speculative_runner_hits_and_finishes_task(tmp_path):
     steps = [PlanStep(1, "点击新建日程", action_hint="click"), PlanStep(2, "点击保存", action_hint="click")]
     plan = Plan(goal="建日程", steps=steps, done_rule={"type": "all", "checks": [{"type": "app", "value": "com.apple.iCal"}]})
