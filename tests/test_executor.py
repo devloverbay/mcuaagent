@@ -216,6 +216,18 @@ def test_open_app_ok_and_blocked(env):
     assert r2.result == "blocked" and r2.safety_rule == "blocked_app"
 
 
+def test_right_click_and_double_click_use_cgevent(env):
+    ex, guard, obs, plan, step = _ctx()
+    cand = _cand_with_ref(actions=("AXPress",))
+    r = ex.click_candidate(cand, obs, step, plan, action_type="right_click")
+    assert r.result == "ok" and r.type == "right_click" and r.method == "cgEvent"
+    assert env.rec["clicks"][-1][2:] == ("right", 1)
+    env.rec["clicks"].clear()
+    r2 = ex.click_candidate(cand, obs, step, plan, action_type="double_click")
+    assert r2.result == "ok" and r2.type == "double_click" and r2.method == "cgEvent"
+    assert env.rec["clicks"][-1][2:] == ("left", 2)
+
+
 def test_scroll_moves_pointer_to_window_center(env):
     ex, guard, obs, plan, step = _ctx()
     res = ex.scroll(-3, obs)

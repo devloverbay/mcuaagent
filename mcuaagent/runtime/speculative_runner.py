@@ -710,7 +710,10 @@ class SpeculativeRunner:
                 self.trace.save_json(prefix + "_route.json", {**route.__dict__, "spec_stats": self.engine.stats if self.engine else {}})
 
                 # ---- execute the chosen candidate (+ optional text / send)
-                action = self.executor.click_candidate(cand, obs, step, plan)
+                click_type = str(getattr(step, "action_hint", "click") or "click").lower()
+                if click_type not in ("right_click", "double_click"):
+                    click_type = "click"
+                action = self.executor.click_candidate(cand, obs, step, plan, action_type=click_type)
                 self.timings["action_ms"] += int(action.latency_ms or 0)
                 before_for_verify = obs
                 typed_text = ""

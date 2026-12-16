@@ -92,7 +92,8 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
 
 ## 4. Planner / Safety / Executor invariants
 
-- `PlanStep.action_hint` values: `click`, `open_app`, `type_and_enter`, `type_and_send`, `send`.
+- `PlanStep.action_hint` values: `click`, `right_click`, `double_click`, `open_app`, `scroll`, `draw`, `type_and_enter`, `type_and_send`, `send`.
+  - Left click: AXPress first if available, then CGEvent left click. `right_click` / `double_click` skip AXPress and use CGEvent (`mouse_click(button="right", clicks=1)` / left clicks=2) with the same occlusion check. Right-click context menus are popup windows: if AX/OCR candidates after the click don't show the menu items, use vision fallback or keyboard menu navigation.
   - `click` + `need_text=true`: click field, type text, do NOT press Enter.
   - `type_and_enter`: click field, type, press Return (address bar, search, calendar title, notes);
     SafetyGuard's send whitelist does NOT apply.

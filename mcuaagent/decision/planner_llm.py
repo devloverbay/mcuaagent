@@ -19,7 +19,7 @@ from ..models import Plan, PlanStep
 from .client_2b import _maybe_json
 
 ALLOWED_DONE_CHECKS = {"app", "window_title_contains", "text_visible", "ax_value_contains", "element_exists"}
-ALLOWED_ACTION_HINTS = {"click", "open_app", "scroll", "draw", "type_and_send", "type_and_enter", "send"}
+ALLOWED_ACTION_HINTS = {"click", "right_click", "double_click", "open_app", "scroll", "draw", "type_and_send", "type_and_enter", "send"}
 
 
 class LLMError(Exception):
@@ -195,7 +195,8 @@ class LLMPlanner:
             "把用户任务拆成 1..8 个顺序子目标。每一步的 instruction 是给一个「每步只能看当前屏幕、从候选控件中选一个」的 GUI 决策模型的指令：\n"
             "1) instruction 必须简短、动作导向、与当时屏幕直接对应（如「点击搜索框」「点击联系人张三」）；每一步只做一件事。\n"
             "2) 需要在该步输入文字时 need_text=true，并在 text_intent 描述要输入什么。\n"
-            "3) action_hint 取值：click（默认，点击某个控件；若 need_text=true 表示点击输入框后输入文字，不按回车）、"
+            "3) action_hint 取值：click（默认，左键单击某个控件；若 need_text=true 表示点击输入框后输入文字，不按回车）、"
+            "right_click（右键点击控件打开上下文菜单）、double_click（双击控件，如打开文件/重命名）、"
             "open_app（打开/切到某应用，必须给 app_target=应用名或 bundle id）、"
             "scroll（滚动/滑动页面或列表：给 scroll_dy 和可选 scroll_dx，负 dy=向下滚动、正 dy=向上滚动；"
             "可选 scroll_duration_s（秒）、scroll_speed（单位/秒，>0 时总距离=速度×时间）、scroll_unit=line|pixel；不填则用配置默认值）、"

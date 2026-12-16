@@ -811,7 +811,10 @@ class Orchestrator:
                     if is_direct_type:
                         action = ActionResult(type="click", result="ok", candidate_id="direct_type", fingerprint="plan_type|direct_type")
                     else:
-                        action = self.executor.click_candidate(candidate, before, step, ctx.plan)
+                        click_type = str(getattr(step, "action_hint", "click") or "click").lower()
+                        if click_type not in ("right_click", "double_click"):
+                            click_type = "click"
+                        action = self.executor.click_candidate(candidate, before, step, ctx.plan, action_type=click_type)
                         step_actions.append(action)
                     if action.result == "ok" and step.need_text and (is_direct_type or action.type == "click"):
                         text = None
