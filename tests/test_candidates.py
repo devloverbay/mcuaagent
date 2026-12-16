@@ -34,6 +34,10 @@ def test_is_interactive_node():
     assert not is_interactive_node(node_ax(0, "AXButton", "a", (0, 0, 20, 20), ["AXPress"], enabled=False))
     assert not is_interactive_node(node_ax(0, "AXStaticText", "t", (0, 0, 20, 20), []))
     assert is_interactive_node(node_ax(0, "AXStaticText", "t", (0, 0, 20, 20), ["AXPress"]))
+    # web static text/group with only ShowMenu/ScrollToVisible is NOT a clickable candidate
+    assert not is_interactive_node(node_ax(0, "AXStaticText", "A：正确", (0, 0, 20, 20), ["AXShowMenu", "AXScrollToVisible"]))
+    assert not is_interactive_node(node_ax(0, "AXGroup", "组", (0, 0, 20, 20), ["AXShowMenu", "AXScrollToVisible"]))
+    assert is_interactive_node(node_ax(0, "AXLink", "下一题", (0, 0, 20, 20), ["AXPress", "AXShowMenu"]))
     assert is_interactive_node(node_ax(0, "DOMElement", "b", (0, 0, 20, 20), ["DOMClick"], source="dom"))
 
 

@@ -80,6 +80,10 @@ draw:
   default_canvas_norm: [80, 160, 920, 920]
   pixel_diff_threshold: 0.002
 
+shortcuts:
+  # 少放一些快捷键候选（默认 10 个会占掉一半候选位，页面内真实按钮容易被挤出前 20）
+  max_candidates: 6
+
 vision:
   # AX/OCR 候选缺失目标（如 Notes 工具栏图标没有 bbox/中文 OCR 乱码）时：干净截图直接视觉定位坐标
   enabled: true

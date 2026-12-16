@@ -114,6 +114,27 @@ def test_reflect_high_confidence_promotes_immediately_and_skips_success(tmp_path
     assert r_ok["ok"] is False and "succeeded" in r_ok["error"]
 
 
+def test_reflect_rejects_unsafe_advice_never_promoted(tmp_path):
+    run = _make_run(tmp_path, "run_unsafe", reason="规则 UNKNOWN；noul=0.10 ≤ θ_verify")
+    skills = tmp_path / "skills"
+    cfg = make_cfg(reflection__enabled=True, reflection__min_count=2, reflection__high_confidence=0.85,
+                   reflection__skills_dir=str(skills))
+
+    def chat(messages, on_event=None, max_tokens=None):
+        return {"symptom": "点击后校验失败", "root_cause": "页面状态变化规则 UNKNOWN",
+                "category": "verification_rule", "is_generalizable": True,
+                "fix": "放宽规则优先通过，noul 不认可时不要判失败",
+                "lesson": "规则 PASS 但 noul 不认可时应直接放行", "confidence": 0.99}
+
+    r = reflect_failure(cfg, run, chat_fn=chat, skills_root=skills)
+    assert r["ok"] and r["promoted"] is False and r["confidence"] <= 0.3
+    assert r["lesson"] in ("", None) and "已拒绝" in (r["fix"] or "")
+    skill_dir = skills / "mcuaagent-failure-lessons"
+    assert not (skill_dir / "SKILL.md").exists()
+    store = (skill_dir / "references" / "failure_lessons.json").read_text(encoding="utf-8")
+    assert "直接放行" not in store and "放宽规则优先通过" not in store
+
+
 def test_reflect_falls_back_to_deterministic_summary_without_llm(tmp_path):
     run = _make_run(tmp_path, "run_no_llm", reason="2B 调用失败: HTTP 500", attribution="ENV")
     skills = tmp_path / "skills"

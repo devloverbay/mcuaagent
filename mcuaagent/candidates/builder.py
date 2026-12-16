@@ -36,6 +36,9 @@ def _wants_menu(instruction: str) -> bool:
     return any(w in ins for w in MENU_INTENT_WORDS)
 
 
+_STRONG_CLICK_ACTIONS = {"AXPress", "AXOpen", "AXConfirm", "AXPick"}
+
+
 def is_interactive_node(node: AXNode) -> bool:
     if not node.enabled or node.bbox_pt is None:
         return False
@@ -43,7 +46,10 @@ def is_interactive_node(node: AXNode) -> bool:
         return True
     if node.role in CLICK_ROLES:
         return True
-    return any(a in CLICK_ACTIONS for a in node.actions)
+    # AXStaticText / AXGroup / AXImage on web pages often expose only AXShowMenu + AXScrollToVisible;
+    # they are not clickable controls. Treating them as candidates makes models click unclickable text
+    # (e.g. quiz option label "A:正确" instead of the actual A/B button) and also suppresses OCR sparse trigger.
+    return any(a in _STRONG_CLICK_ACTIONS for a in node.actions)
 
 
 class CandidateBuilder:

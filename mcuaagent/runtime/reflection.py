@@ -157,6 +157,13 @@ def _deterministic_summary(ctx: dict) -> dict:
     }
 
 
+_UNSAFE_ADVICE_RE = re.compile(
+    r"(放宽|跳过|绕过|忽略|关闭|取消|降低|不用).{0,14}(校验|验证|规则|noul|白名单|安全|检查|门槛)"
+    r"|不要.{0,8}(判失败|回滚)|不应.{0,10}(判失败|回滚)|rule_first.{0,14}(放行|通过)|直接放行|放行错误",
+    re.I,
+)
+
+
 def _extract_pm(obj: Any) -> dict:
     if not isinstance(obj, dict):
         return {}
@@ -169,6 +176,15 @@ def _extract_pm(obj: Any) -> dict:
         "lesson": redact(obj.get("lesson", ""), 500),
         "confidence": max(0.0, min(1.0, float(obj.get("confidence", 0.5) or 0.0))),
     }
+    blob = f"{out.get('fix', '')}\n{out.get('lesson', '')}"
+    if _UNSAFE_ADVICE_RE.search(blob):
+        # Post-mortem model suggested weakening safety/verification (e.g. "放宽规则优先通过",
+        # "跳过 noul"): never auto-promote this; keep only safe guidance.
+        out["unsafe_advice"] = True
+        out["is_generalizable"] = False
+        out["confidence"] = min(float(out.get("confidence", 0.3) or 0.3), 0.3)
+        out["lesson"] = ""
+        out["fix"] = "模型建议涉及放宽/跳过校验或安全规则，已拒绝；正确方向是改进候选定位、观测证据与安全重试/重规划，而不是降低校验门槛。"
     return out
 
 
@@ -293,7 +309,7 @@ def reflect_failure(
         pm = _deterministic_summary(ctx)
     pm["symptom"] = pm.get("symptom") or str(final.get("reason") or "")[:160]
     pm["trace_dir"] = str(Path(trace_dir))
-    if not pm.get("lesson"):
+    if not pm.get("lesson") and not pm.get("unsafe_advice"):
         pm["lesson"] = pm.get("fix") or pm.get("root_cause") or ""
 
     # stable dedupe signature (attribution + redacted reason + category)
@@ -388,6 +404,8 @@ def _build_messages(ctx: dict) -> list[dict]:
         "规则：\n"
         "- 若只是偶发环境问题（网络超时、窗口暂时被挡），is_generalizable=false，confidence 低；\n"
         "- 若根因是代码/校验/候选/规划/工具使用的普遍问题，给高 confidence 并写清楚 lesson；\n"
+        "- 严禁建议放宽/跳过/绕过/忽略安全校验、noul 校验、发送白名单或安全规则；修好问题应靠更准确的候选/视觉定位/"
+        "更客观的规则证据/更安全的工具调用，而不是降低校验门槛；\n"
         "- 不要把任何密钥、token、个人隐私写进结果；不要输出截图或 base64。"
     )
     user = "失败运行 trace 摘要（已脱敏）：\n" + context_json + "\n\n请输出失败复盘 JSON。"

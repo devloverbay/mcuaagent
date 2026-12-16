@@ -194,7 +194,9 @@ class LLMPlanner:
             "你是 macOS 桌面自动化助手的任务规划器。你只输出 JSON，不执行任何操作。\n"
             "把用户任务拆成 1..8 个顺序子目标。每一步的 instruction 是给一个「每步只能看当前屏幕、从候选控件中选一个」的 GUI 决策模型的指令：\n"
             "1) instruction 必须简短、动作导向、与当时屏幕直接对应（如「点击搜索框」「点击联系人张三」）；每一步只做一件事。\n"
-            "2) 需要在该步输入文字时 need_text=true，并在 text_intent 描述要输入什么。\n"
+            "2) 需要在该步输入文字时 need_text=true，并在 text_intent 描述要输入什么。"
+            "在 WPS/Excel/表格中粘贴多列或多行数据时，text_intent 必须直接写出最终文字：列之间用制表符 \\t 分隔、行之间用换行 \\n 分隔"
+            "（例如 姓名\\t学号\\t语文\\t数学\\t英语\\t总分）；单元格里只写纯值（如 90），不要把「语文90」或解释文字写进单元格，也不要用空格代替制表符。\n"
             "3) action_hint 取值：click（默认，左键单击某个控件；若 need_text=true 表示点击输入框后输入文字，不按回车）、"
             "right_click（右键点击控件打开上下文菜单）、double_click（双击控件，如打开文件/重命名）、"
             "open_app（打开/切到某应用，必须给 app_target=应用名或 bundle id）、"
@@ -208,7 +210,9 @@ class LLMPlanner:
             "4) 可选 expect 用于客观校验：{\"type\":\"app\",\"value\":\"bundle id 或应用名\"}、{\"type\":\"window_title_contains\",\"value\":\"...\"}、"
             "{\"type\":\"text_visible\",\"value\":\"...\"}、{\"type\":\"ax_value_contains\",\"value\":\"...\"}；不确定就填 null。"
             "expect 会被当作硬性校验，菜单项/按钮文案不要凭猜测填写（例如菜单实际叫「关闭」就不要写「关闭窗口」）；只有用户任务里明确给出的文字、打开应用后的 app、或非常有把握的窗口标题才填，否则填 null。\n"
-            "5) done_rule 必须写，表示任务完成时界面的客观特征，格式 {\"type\":\"all\",\"checks\":[...]}，checks 可用类型同上。\n"
+            "5) done_rule 必须写，表示任务完成时界面的客观特征，格式 {\"type\":\"all\",\"checks\":[...]}，checks 可用类型同上。"
+            "表格/电子表格类任务不要把整行多列拼成带空格的一整串当 text_visible（单元格是分开的，AX/OCR 通常匹配不到）；"
+            "优先用 app + 窗口标题（如 app=com.kingsoft.wpsoffice.mac、window_title_contains=文件名/工作簿），必要时再用单个单元格/短文本。\n"
             "6) 不要输出坐标；不要假设屏幕上一定有某个控件；如果找不到，后续可由 replan 修正。\n"
             "只输出一个 JSON 对象：{\"goal\":\"...\",\"steps\":[{\"id\":1,\"instruction\":\"...\",\"need_text\":false,\"text_intent\":null,"
             "\"action_hint\":\"click\",\"app_target\":null,\"expect\":null}],\"done_rule\":{\"type\":\"all\",\"checks\":[]}}\n"
@@ -417,7 +421,8 @@ class LLMPlanner:
             return extract_literal(intent)
         try:
             messages = [
-                {"role": "system", "content": "你负责把「文字意图」写成要输入到目标应用里的最终文字。只输出要输入的文字本身：不要解释、不要引号、不要 Markdown、不要换行包裹。"},
+                {"role": "system", "content": "你负责把「文字意图」写成要输入到目标应用里的最终文字。只输出要输入的文字本身：不要解释、不要引号、不要 Markdown、不要代码块。"
+                                              "如果意图要求输入表格/多列/多行数据，必须保留制表符 \\t 分列和实际换行 \\n 分行；单元格里只写纯值，不要加「语文/数学」标签或说明。"},
                 {"role": "user", "content": "用户任务：" + task + "\n文字意图：" + intent + "\n当前上下文：" + (context_summary or "（无）")[:800]},
             ]
             text = self._chat(messages, json_mode=False)
