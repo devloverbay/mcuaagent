@@ -1,8 +1,10 @@
 """App launching / resolving helpers (NSWorkspace via `open`, bundle aliases)."""
 from __future__ import annotations
 
+import difflib
 import os
 import plistlib
+import re
 import subprocess
 import time
 from typing import Any, Optional
@@ -44,6 +46,101 @@ def _app_name_index() -> dict[str, str]:
                 if key and key not in _APP_INDEX_CACHE:
                     _APP_INDEX_CACHE[key] = path
     return _APP_INDEX_CACHE
+
+
+def list_installed_apps(*, use_mdfind: bool = True) -> list[dict]:
+    """List installed .app bundles (runs filesystem scan + Spotlight `mdfind`) -> [{name,path,bundle,aliases}]."""
+    found: dict[str, dict] = {}
+    roots = ["/Applications", os.path.expanduser("~/Applications"), "/System/Applications",
+             "/System/Applications/Utilities"]
+    for root in roots:
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.lower().endswith(".app"):
+                continue
+            path = os.path.join(root, entry)
+            if not os.path.isdir(path):
+                continue
+            idx = _app_name_index()
+            # recover names from the index cache by path
+            names = sorted({k for k, v in idx.items() if v == path})
+            bundle = ""
+            try:
+                with open(os.path.join(path, "Contents", "Info.plist"), "rb") as f:
+                    info = plistlib.load(f)
+                bundle = str(info.get("CFBundleIdentifier") or "")
+                for key in ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"):
+                    v = info.get(key)
+                    if isinstance(v, str) and v.strip() and v.strip().lower() not in names:
+                        names.append(v.strip().lower())
+            except Exception:
+                pass
+            display = names[-1] if names else entry[:-4]
+            found[os.path.realpath(path)] = {"name": display, "path": path, "bundle": bundle, "aliases": names}
+    if use_mdfind:
+        try:
+            proc = subprocess.run(["mdfind", "kMDItemContentType == 'com.apple.application-bundle'"],
+                                  capture_output=True, text=True, timeout=3.0)
+            for line in (proc.stdout or "").splitlines():
+                p = line.strip()
+                if not p.endswith(".app") or not os.path.isdir(p):
+                    continue
+                rp = os.path.realpath(p)
+                if rp in found:
+                    continue
+                display = os.path.basename(p)[:-4]
+                bundle = ""
+                try:
+                    with open(os.path.join(p, "Contents", "Info.plist"), "rb") as f:
+                        info = plistlib.load(f)
+                    bundle = str(info.get("CFBundleIdentifier") or "")
+                    display = str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or display)
+                except Exception:
+                    pass
+                found[rp] = {"name": display, "path": p, "bundle": bundle, "aliases": [display.lower(), os.path.basename(p)[:-4].lower()]}
+        except Exception:
+            pass
+    return sorted(found.values(), key=lambda a: a["name"].lower())
+
+
+def _norm_app(s: str) -> str:
+    return re.sub(r"[\s_\-\.]+", "", (s or "").lower())
+
+
+def suggest_apps(target: str, limit: int = 8) -> list[dict]:
+    """Rank installed apps by similarity to `target` (used when `open -a` cannot find the app)."""
+    t = (target or "").strip()
+    if not t:
+        return []
+    tn = _norm_app(t)
+    scored: list[dict] = []
+    for a in list_installed_apps():
+        best = 0.0
+        for nm in [a.get("name", ""), a.get("bundle", "")] + list(a.get("aliases", [])) + [os.path.basename(a.get("path", ""))[:-4]]:
+            if not nm:
+                continue
+            nn = _norm_app(nm)
+            if not nn:
+                continue
+            if nn == tn:
+                s = 1.0
+            elif tn and (tn in nn or nn in tn) and min(len(tn), len(nn)) >= 2:
+                s = 0.85
+            else:
+                s = difflib.SequenceMatcher(None, tn, nn).ratio() * 0.75
+                # token overlap for multi-word names e.g. "WPS Office" vs "wpsoffice"
+                tt = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", t.lower()))
+                nt = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", nm.lower()))
+                if tt and nt:
+                    s = max(s, 0.5 * len(tt & nt) / len(tt) + 0.25 * len(tt & nt) / len(tt | nt))
+            best = max(best, s)
+        if best > 0:
+            scored.append({**a, "score": round(best, 3)})
+    scored.sort(key=lambda a: (-a["score"], a.get("name", "").lower()))
+    return scored[:max(1, int(limit))]
 
 
 def _find_installed_app_path(target: str) -> Optional[str]:
@@ -147,6 +244,23 @@ def open_app(cfg: Any, target: str, timeout_s: float = 6.0) -> tuple[bool, str, 
         if proc.returncode == 0:
             return True, method, ""
         last_err = f"{method}: {(proc.stderr or proc.stdout or '').strip()[:200]}"
+    # Not found by name/bundle/path: run installed-app discovery command and try high-similarity matches
+    try:
+        suggestions = suggest_apps(t["raw"] or t["name"] or t["bundle"], limit=6)
+    except Exception:
+        suggestions = []
+    for s in suggestions:
+        if float(s.get("score", 0.0)) < 0.5:
+            continue
+        try:
+            proc = subprocess.run(["open", "-a", s["path"]], capture_output=True, text=True, timeout=timeout_s)
+            if proc.returncode == 0:
+                return True, f"open -a(match:{s['name']})", ""
+        except Exception:
+            continue
+    if suggestions:
+        summary = "; ".join(f"{s['name']}({s['path']}, score={s['score']})" for s in suggestions[:5])
+        last_err = (last_err or "open 失败") + f"；已用命令扫描本机应用，相近候选：{summary}"
     return False, attempts[-1][0], last_err or "open 失败"
 
 

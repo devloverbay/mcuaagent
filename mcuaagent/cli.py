@@ -513,6 +513,22 @@ def cmd_draw(args) -> int:
 
 def cmd_apps(args) -> int:
     cfg = _load(args)
+    if getattr(args, "installed", False) or getattr(args, "search", None):
+        from .mac import apps as mac_apps
+
+        if getattr(args, "search", None):
+            rows = mac_apps.suggest_apps(args.search, limit=15)
+            _print(f"[已安装应用搜索：{args.search}]")
+            if not rows:
+                _print("  （没有匹配的已安装应用）")
+            for r in rows:
+                _print(f"  {r['score']:.2f}  {r['name']:<28} {r['path']}  bundle={r.get('bundle', '')}")
+        else:
+            rows = mac_apps.list_installed_apps()
+            _print(f"[本机已安装应用] 共 {len(rows)} 个")
+            for r in rows:
+                _print(f"  {r['name']:<28} {r['path']}  bundle={r.get('bundle', '')}")
+        return 0
     _print("[配置的 app 别名]")
     for alias, v in (cfg.section("apps").get("aliases") or {}).items():
         if isinstance(v, dict):
@@ -628,8 +644,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mock", action="store_true")
     p.set_defaults(func=cmd_probe_2b)
 
-    p = sub.add_parser("apps", help="列出 app 别名与运行中的应用")
+    p = sub.add_parser("apps", help="列出 app 别名与运行中的应用；--installed/--search 用命令查看已安装应用")
     add_config(p)
+    p.add_argument("--installed", action="store_true", help="用命令扫描并列出本机已安装的 .app 应用")
+    p.add_argument("--search", default=None, help="按名字模糊搜索本机已安装应用（如 --search \"WPS Office\"）")
     p.set_defaults(func=cmd_apps)
 
     p = sub.add_parser("trace", help="打印一次运行的 final.json")

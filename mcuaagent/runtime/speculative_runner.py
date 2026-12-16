@@ -595,6 +595,19 @@ class SpeculativeRunner:
                     self.timings["action_ms"] += int(action.latency_ms or 0)
                     self._emit("action", step=steps_used, retry=retry, action=action, actions=[action])
                     self.trace.save_json(prefix + "_action.json", action.to_dict())
+                    if action.result != "ok" and "Unable to find application" in (action.error or ""):
+                        # requirement: when an app is not found, first inspect installed apps and report candidates
+                        try:
+                            sugg = mac_apps.suggest_apps(step.app_target or action.text or "", limit=8)
+                        except Exception:
+                            sugg = []
+                        if sugg:
+                            txt = "、".join(f"{s['name']}（{s['path']}，{s['score']}）" for s in sugg[:6])
+                            self._note(f"  [apps] 未找到「{step.app_target or action.text}」，命令扫描本机已安装应用，相近候选：{txt}")
+                        else:
+                            self._note(f"  [apps] 未找到「{step.app_target or action.text}」，命令扫描本机已安装应用：没有名字相近的候选")
+                        if self.trace is not None:
+                            self.trace.event("app_discovery", target=step.app_target or action.text or "", suggestions=sugg[:8])
                     matched = False
                     if action.result == "ok":
                         matched = mac_apps.wait_until_frontmost(self.cfg, action.text or step.app_target or "", timeout_s=self.open_app_wait_s)
