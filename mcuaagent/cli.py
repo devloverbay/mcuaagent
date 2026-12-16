@@ -549,6 +549,21 @@ def cmd_apps(args) -> int:
     return 0
 
 
+def cmd_reflect(args) -> int:
+    from .runtime.reflection import reflect_failure
+
+    cfg = _load(args)
+    res = reflect_failure(cfg, args.dir, on_event=lambda text: _print(text))
+    if not res.get("ok"):
+        _print(f"✗ 复盘失败：{res.get('error')}")
+        return 1
+    brief = {k: res.get(k) for k in ("signature", "category", "count", "promoted", "confidence",
+                                     "symptom", "root_cause", "fix", "lesson", "skill_path", "store_path",
+                                     "pending_path", "model_error")}
+    _print(json.dumps(brief, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_trace(args) -> int:
     d = Path(args.dir)
     final = d / "final.json" if d.is_dir() else d
@@ -649,6 +664,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--installed", action="store_true", help="用命令扫描并列出本机已安装的 .app 应用")
     p.add_argument("--search", default=None, help="按名字模糊搜索本机已安装应用（如 --search \"WPS Office\"）")
     p.set_defaults(func=cmd_apps)
+
+    p = sub.add_parser("reflect", help="对一次失败/暂停的 run trace 做自动复盘，写入 lessons 并生成/更新失败教训 skill")
+    add_config(p)
+    p.add_argument("dir", help="run 目录（含 final.json / events.jsonl / step_*.json）")
+    p.set_defaults(func=cmd_reflect)
 
     p = sub.add_parser("trace", help="打印一次运行的 final.json")
     p.add_argument("dir", help="run 目录或 final.json")

@@ -174,6 +174,12 @@ class SpeculativeRunner:
                f"spec={json.dumps(self.engine.stats if self.engine else {}, ensure_ascii=False)}")
             + f"\n          trace：{result.trace_dir}"
         ))
+        if status in ("FAILED", "PAUSED") and bool(self.cfg.get("reflection.enabled", False)):
+            try:
+                from .reflection import reflect_failure_async
+                reflect_failure_async(self.cfg, result.trace_dir, on_event=self._note)
+            except Exception as e:
+                self._note(f"  [reflect] 无法启动失败复盘：{e}")
         return result
 
     def _observe(self, phase: str, step_no: int, trace_prefix: str, *, fast: bool = False, app_hint: Optional[str] = None) -> Optional[Observation]:

@@ -125,6 +125,8 @@ _ENV_OVERRIDES: dict[str, tuple[str, type]] = {
     "MCUAAGENT_SCROLL_DURATION_S": ("scroll.duration_s", float),
     "MCUAAGENT_SCROLL_SPEED": ("scroll.speed", float),
     "MCUAAGENT_SCROLL_FREQUENCY": ("scroll.frequency", int),
+    "MCUAAGENT_REFLECTION_ENABLED": ("reflection.enabled", bool),
+    "MCUAAGENT_REFLECTION_SKILLS_DIR": ("reflection.skills_dir", str),
 }
 
 

@@ -105,6 +105,15 @@ vision:
   refine_crop_norm: 300    # 二次裁剪窗口边长（norm1000；300=屏幕 30% 范围）
   min_confidence: 0.25     # 低于该置信度不盲目点击
 
+reflection:
+  # 失败自动复盘 → 写入 lessons / 自动生成 mcuaagent-failure-lessons skill
+  enabled: false            # 全 DeepSeek + 超前推理配置里开启；env MCUAAGENT_REFLECTION_ENABLED=1
+  min_count: 2              # 同一失败签名重复出现次数达到该值 → 自动晋升进 SKILL.md
+  high_confidence: 0.85     # 或模型复盘置信度达到该值 → 立即晋升
+  max_tokens: 900           # 复盘 LLM 输出 JSON 的 token 上限
+  max_events: 40            # trace 中带入的最近事件条数上限
+  skills_dir: "${MCUAAGENT_REFLECTION_SKILLS_DIR:-}"   # 留空=项目 .opencode/skills（否则 ~/.config/opencode/skills）
+
 draw:
   # 自由绘制（真实 CGEvent 按下-拖动-抬起）：DeepSeek 输出 JSON strokes 后由 ActionExecutor.draw_strokes 执行
   enabled: false            # 默认 2B/Orchestrator 路径不启用；全 DeepSeek + 超前推理配置里设为 true

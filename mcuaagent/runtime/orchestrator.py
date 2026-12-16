@@ -268,6 +268,13 @@ class Orchestrator:
         self._emit("finish", status=status, reason=reason, attribution=attribution, steps=steps_used,
                    fallback_used=fallback_used, elapsed_ms=result.elapsed_ms, trace_dir=result.trace_dir,
                    timings=timings_dict)
+        if status in ("FAILED", "PAUSED") and bool(self.cfg.get("reflection.enabled", False)):
+            try:
+                from .reflection import reflect_failure_async
+                reflect_failure_async(self.cfg, result.trace_dir,
+                                      on_event=lambda text: self._emit("note", text=text))
+            except Exception:
+                pass
         return result
 
     @staticmethod

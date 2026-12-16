@@ -58,6 +58,16 @@ llm:
 execution:
   select_all_before_type: true
 
+reflection:
+  # 失败/暂停结束后台自动复盘：DeepSeek 总结根因/修复/教训 → 写入 references/failure_lessons.json
+  # 未晋升的进 references/pending_lessons.md；重复 ≥min_count 或置信度 ≥high_confidence 自动生成
+  # .opencode/skills/mcuaagent-failure-lessons/SKILL.md
+  enabled: true
+  min_count: 2
+  high_confidence: 0.85
+  max_tokens: 900
+  max_events: 40
+
 draw:
   # 真实自由绘制：DeepSeek 输出 JSON strokes + canvas_norm，本地用 CGEvent 沿笔画拖动鼠标
   enabled: true

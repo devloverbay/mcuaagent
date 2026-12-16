@@ -127,6 +127,21 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
   - Direct CLI: `mcuaagent draw -c configs/all_deepseek_speculative.yaml --deepseek "画一只简笔画小熊猫"`
     or `mcuaagent draw --json plan.json [--canvas x0 y0 x1 y1] [--duration D] [--speed S]`.
 
+## 4.5 Automatic failure post-mortem → skill
+
+- When a run ends `FAILED`/`PAUSED` and `reflection.enabled: true` (all-DeepSeek profile), the runner spawns
+  `mcuaagent.runtime.reflection.reflect_failure_async`: traces are redacted (keys/tokens/Bearer/credentials)
+  and summarized by DeepSeek into symptom/root_cause/category/is_generalizable/fix/lesson/confidence.
+- Storage: `.opencode/skills/mcuaagent-failure-lessons/references/failure_lessons.json` (deduped by stable
+  signature = attribution + reason + category, count/confidence updated); unpromoted lessons go to
+  `references/pending_lessons.md`; promoted lessons (count ≥ `reflection.min_count` default 2 OR confidence ≥
+  `reflection.high_confidence` default 0.85) regenerate `.opencode/skills/mcuaagent-failure-lessons/SKILL.md`.
+- Manual run: `mcuaagent reflect <run_dir>` (loads `.opencode/skills` project root; override
+  `reflection.skills_dir` or `MCUAAGENT_REFLECTION_SKILLS_DIR`). Logs print `[reflect] 失败复盘已...`.
+- Guards: never auto-edit the hand-curated `mcuaagent-gui-debugging/SKILL.md`; auto skill is separate and
+  regenerated; no screenshots/base64 stored, secrets redacted, success/aborted runs skipped, env-only failures
+  get low confidence / not generalizable.
+
 ## 5. Debug commands / evidence collection
 
 ```bash
