@@ -111,6 +111,15 @@ def test_reconcile_prediction_id_text_and_shortcut():
     assert c is None and how.startswith("target_miss")
     c, how = reconcile_prediction(SpecPrediction(step_index=1, error="boom"), cands)
     assert c is None and how == "no_prediction"
+    # regression: app-context noun in the target must not match the Dock's app icon
+    dock = make_candidate("ax_9", "备忘录")
+    dock.role = "AXDockItem"
+    c, how = reconcile_prediction(SpecPrediction(step_index=0, target_text="备忘录窗口左上角的绿色全屏按钮"), [dock], threshold=0.5)
+    assert c is None and how.startswith("target_miss")
+    # quoted short label in sidebar description still matches a button-like candidate
+    btn = make_candidate("ax_10", "通用")
+    c, how = reconcile_prediction(SpecPrediction(step_index=0, target_text="系统设置窗口侧边栏中的「通用」"), [btn], threshold=0.5)
+    assert c is not None and c.id == "ax_10"
 
 
 def _marked_step(messages: list[dict]) -> int:

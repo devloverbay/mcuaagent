@@ -43,8 +43,10 @@ verify:
   noul_policy: rule_first
 
 ocr:
-  # 全 DeepSeek 模式下每步观测都可能有 OCR，fast 档降低图像预处理/识别耗时
-  recognition_level: fast
+  # 注意：fast 档在中文字体/备忘录等界面会把中文识别成乱码（实测 "é •E• ..."），导致候选失效；
+  # 正确率优先保留 accurate（约 0.3s/次），需要极限速度可在确认界面文字简单时再改 fast。
+  recognition_level: accurate
+  max_side: 1400
 
 llm:
   model: deepseek-flash

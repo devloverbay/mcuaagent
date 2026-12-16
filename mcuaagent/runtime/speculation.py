@@ -115,14 +115,35 @@ def reconcile_prediction(
         key_intent = pred.action_type in ("press_key", "key", "shortcut") or "快捷键" in target or any(
             s in target for s in ("⌘", "⇧", "⌥", "cmd", "command")
         )
+        low_target = target.lower()
+        dock_intent = any(k in low_target for k in ("程序坞", "dock", "底部图标", "托盘"))
+        menu_intent = any(k in low_target for k in ("菜单", "menu"))
+        control_roles = {"AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTabGroup"}
         for c in candidates:
             if c.source == "key" and not key_intent:
+                continue
+            role = str(c.role or "")
+            # Context nouns must not match the wrong UI surface:
+            # e.g. target "备忘录窗口左上角的绿色全屏按钮" must NOT match the Dock's "备忘录" icon.
+            if role == "AXDockItem" and not dock_intent:
+                continue
+            if role in ("AXMenuBarItem", "AXMenuItem") and not menu_intent:
                 continue
             cn = normalize_text(c.text)
             if not cn:
                 continue
-            if tn and (tn == cn or (len(tn) >= 2 and tn in cn) or (len(cn) >= 2 and cn in tn)):
-                score = 0.95 if tn == cn else 0.85
+            quoted = any(f"{a}{c.text.strip()}{b}" in target for a, b in (("「", "」"), ("『", "』"), ("“", "”"), ('"', '"'), ("'", "'")))
+            if tn == cn:
+                score = 0.95
+            elif len(tn) >= 2 and tn in cn:  # candidate is more specific than the predicted phrase
+                score = 0.85
+            elif len(cn) >= 2 and cn in tn:  # candidate is a shorter label inside a long description
+                # require quotes / high coverage / a real button-like role; otherwise a generic app/context noun would win
+                coverage = len(cn) / max(1, len(tn))
+                if quoted or coverage >= 0.5 or role in control_roles:
+                    score = 0.85
+                else:
+                    score = min(0.45, text_match_score(c.text, target) * 0.6)
             else:
                 score = text_match_score(c.text, target)
                 if c.role_description:
