@@ -103,6 +103,19 @@ class SpeculativeRunner:
     def _note(self, text: str) -> None:
         self._emit("note", text=text)
 
+    def _rollback_speculation(self, from_step_index: int, reason: str) -> None:
+        """Immediately invalidate in-flight / queued look-ahead predictions after a failed verification.
+
+        Running HTTP streams cannot be killed mid-read, but their tickets are removed from the active set:
+        late deltas / results are ignored and can never be consumed for a later step.
+        """
+        if self.engine is None:
+            return
+        self.engine.cancel_from(max(0, int(from_step_index)))
+        self._note(f"  [spec] 回退：取消 step#{int(from_step_index) + 1} 起的超前预测（{reason}），将从真实画面重新观测并重启")
+        if self.trace is not None:
+            self.trace.event("spec_rollback", from_step_index=int(from_step_index), reason=reason[:200])
+
     def _on_spec_event(self, ev: dict) -> None:
         kind = ev.get("kind")
         idx = ev.get("step_index")
@@ -340,6 +353,7 @@ class SpeculativeRunner:
                     if not verification.passed:
                         retry += 1
                         force_restart = True
+                        self._rollback_speculation(cursor + 1, f"open_app 校验失败: {verification.reason[:80]}")
                         if retry > self.max_retry:
                             new_plan = self._replan(plan, task, after, history, f"打开应用 {step.app_target} 校验失败：{verification.reason}")
                             if new_plan is None:
@@ -485,9 +499,10 @@ class SpeculativeRunner:
                             force_restart = False  # fresh window was already started from the real post-action observation
                     continue
 
-                # verification failed -> retry same step or replan
+                # verification failed -> retry same step or replan; invalidate speculative future steps right now
                 retry += 1
                 force_restart = True
+                self._rollback_speculation(cursor + 1, f"步骤校验失败: {(verification.reason or '')[:80]}")
                 if retry > self.max_retry:
                     new_plan = self._replan(plan, task, after or obs, history, f"步骤「{step.instruction}」校验失败：{verification.reason}")
                     if new_plan is None:
