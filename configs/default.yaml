@@ -97,6 +97,13 @@ execution:
   # 输入文字前先 ⌘A 全选再粘贴（替换输入框里已有的残留文字；默认关，GUI 场景建议开）
   select_all_before_type: "${MCUAAGENT_SELECT_ALL_BEFORE_TYPE:-0}"
 
+scroll:
+  # 滑动/滚轮默认参数（计划步骤 scroll_duration_s / scroll_speed 或 CLI --duration / --speed 可覆盖）
+  unit: "${MCUAAGENT_SCROLL_UNIT:-line}"          # line（行）| pixel（像素）
+  duration_s: "${MCUAAGENT_SCROLL_DURATION_S:-0.35}"  # 滑动持续时间秒；0 = 单次立即滚动
+  speed: "${MCUAAGENT_SCROLL_SPEED:-0}"           # >0 时总距离 = speed × duration_s（单位/秒），方向由 dy/dx 符号决定；0 = 用给定 dy/dx 距离
+  frequency: "${MCUAAGENT_SCROLL_FREQUENCY:-60}"  # 平滑滑动事件频率 Hz
+
 thresholds:
   # 占位初值，M3 在验证集上标定后替换；见 docs/03-流程图.md F8
   done: 0.70      # θ_done：2B done 判定完成

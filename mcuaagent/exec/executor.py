@@ -24,6 +24,11 @@ class ActionExecutor:
         self.paste_wait_s = float(get("verify.paste_wait_s", 0.35))
         self.display_index = max(1, int(get("obs.display", 1) or 1))  # controlled display (screen mode)
         self.select_all_before_type = bool(get("execution.select_all_before_type", False))
+        # Smooth scroll / swipe defaults (config `scroll:`); per-call args override them.
+        self.scroll_unit = str(get("scroll.unit", "line") or "line").lower()
+        self.scroll_duration_s = float(get("scroll.duration_s", 0.0) or 0.0)
+        self.scroll_speed = float(get("scroll.speed", 0.0) or 0.0)
+        self.scroll_frequency = int(get("scroll.frequency", 60) or 60)
 
     # ------------------------------------------------------------- safety
     def _resolve_safety(self, sd: SafetyDecision) -> tuple[bool, str, str]:
@@ -329,13 +334,43 @@ class ActionExecutor:
         )
 
     # ------------------------------------------------------------- misc
-    def scroll(self, dy: int, obs: Observation, dx: int = 0) -> ActionResult:
+    def scroll(
+        self,
+        dy: float,
+        obs: Optional[Observation],
+        dx: float = 0,
+        *,
+        duration_s: Optional[float] = None,
+        speed: Optional[float] = None,
+        unit: Optional[str] = None,
+        move_to_window: bool = True,
+    ) -> ActionResult:
+        """Scroll/swipe with configurable duration and speed.
+
+        - `duration_s`: spread the scroll over this many seconds (0 = single immediate CGEvent).
+        - `speed`: >0 means total distance = speed × duration_s (unit/s), direction from (dy, dx);
+          when speed=0 the given dy/dx are the total distance.
+        Defaults come from config `scroll.duration_s` / `scroll.speed` / `scroll.unit` / `scroll.frequency`.
+        """
         t0 = time.perf_counter()
+        dur = self.scroll_duration_s if duration_s is None else max(0.0, float(duration_s or 0.0))
+        spd = self.scroll_speed if speed is None else max(0.0, float(speed or 0.0))
+        uni = str(unit or self.scroll_unit or "line").lower()
+        if uni not in ("line", "pixel"):
+            uni = "line"
         try:
-            if obs.window is not None:
+            if move_to_window and obs is not None and getattr(obs, "window", None) is not None:
                 b = obs.window.bounds
                 mac_input.mouse_move(b.x + b.w / 2.0, b.y + b.h / 2.0, settle=0.03)
-            mac_input.scroll(int(dy), int(dx), unit="line")
-            return ActionResult(type="scroll", method="cgEvent", result="ok", latency_ms=int((time.perf_counter() - t0) * 1000))
+            events = mac_input.scroll(float(dy), float(dx), unit=uni, duration_s=dur, speed=spd,
+                                      frequency=self.scroll_frequency)
+            summary = f"dy={dy:g},dx={dx:g},unit={uni},duration={dur:g}s,speed={spd:g}/s,events={events}"
+            return ActionResult(
+                type="scroll", method="cgEvent", result="ok", text=summary,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                steps=[{"method": "scroll", "dy": float(dy), "dx": float(dx), "unit": uni,
+                        "duration_s": dur, "speed": spd, "frequency": self.scroll_frequency, "events": events}],
+            )
         except Exception as e:
-            return ActionResult(type="scroll", method="cgEvent", result="failed", error=f"滚轮失败: {e}", latency_ms=int((time.perf_counter() - t0) * 1000))
+            return ActionResult(type="scroll", method="cgEvent", result="failed", error=f"滑动失败: {e}",
+                                latency_ms=int((time.perf_counter() - t0) * 1000))

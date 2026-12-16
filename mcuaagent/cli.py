@@ -427,6 +427,31 @@ def cmd_probe_2b(args) -> int:
 # ---------------------------------------------------------------------------
 # apps / trace
 # ---------------------------------------------------------------------------
+def cmd_scroll(args) -> int:
+    from .exec.executor import ActionExecutor
+    from .obs.observer import Observer
+    from .safety.guard import SafetyGuard
+
+    cfg = _load(args)
+    obs = None
+    if not getattr(args, "no_move", False):
+        try:
+            obs = Observer(cfg).observe("scroll")
+        except Exception as e:
+            _print(f"  · 观测失败，直接在当前鼠标位置滑动：{e}")
+    executor = ActionExecutor(cfg, SafetyGuard(cfg))
+    action = executor.scroll(
+        float(args.dy), obs, dx=float(args.dx),
+        duration_s=args.duration, speed=args.speed, unit=args.unit,
+        move_to_window=not getattr(args, "no_move", False),
+    )
+    if action.result == "ok":
+        _print(f"✓ 滑动完成：{action.text or ''}（{action.latency_ms}ms）")
+        return 0
+    _print(f"✗ 滑动失败：{action.error or action.result}")
+    return 1
+
+
 def cmd_apps(args) -> int:
     cfg = _load(args)
     _print("[配置的 app 别名]")
@@ -515,6 +540,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runs-dir", default=None, help="trace 输出根目录（默认 runs/）")
     p.add_argument("--verbose", "-v", action="store_true")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("scroll", help="直接执行一次滑动/滚轮（可设置持续时间与速度）")
+    add_config(p)
+    p.add_argument("--dy", type=float, default=-10.0, help="垂直滚动量（负=向下，正=向上；单位见 --unit）")
+    p.add_argument("--dx", type=float, default=0.0, help="水平滚动量（负=向右/左，默认 0）")
+    p.add_argument("--duration", type=float, default=None, help="持续时间秒（默认取配置 scroll.duration_s）")
+    p.add_argument("--speed", type=float, default=None,
+                   help="速度（unit/s）；>0 时总距离=速度×时间，方向由 dy/dx 符号决定；默认取配置 scroll.speed")
+    p.add_argument("--unit", choices=("line", "pixel"), default=None, help="滚动单位（默认取配置 scroll.unit）")
+    p.add_argument("--no-move", action="store_true", help="不观测/不移动鼠标到窗口中心，直接在当前鼠标位置滑动")
+    p.set_defaults(func=cmd_scroll)
 
     p = sub.add_parser("probe-2b", help="发送一条合成请求验证 2B 服务与响应解析")
     add_config(p)

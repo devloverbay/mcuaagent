@@ -24,7 +24,7 @@ def env(monkeypatch):
     monkeypatch.setattr(mac_input, "mouse_click", lambda x, y, button="left", clicks=1: rec["clicks"].append((round(x, 2), round(y, 2), button, clicks)))
     monkeypatch.setattr(mac_input, "press_key", lambda combo: rec["keys"].append(combo))
     monkeypatch.setattr(mac_input, "mouse_move", lambda x, y, settle=0.0: rec["moves"].append((x, y)))
-    monkeypatch.setattr(mac_input, "scroll", lambda dy, dx=0, unit="line": rec["scrolls"].append((dy, dx)))
+    monkeypatch.setattr(mac_input, "scroll", lambda dy, dx=0, unit="line", **kw: (rec["scrolls"].append((dy, dx)) or 1))
 
     class FakeClipboard:
         board = {"text": "old-clip"}

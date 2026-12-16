@@ -103,10 +103,60 @@ def mouse_drag(x1: float, y1: float, x2: float, y2: float, duration: float = 0.3
     _post(up)
 
 
-def scroll(dy: int, dx: int = 0, unit: str = "line") -> None:
+def scroll(
+    dy: float,
+    dx: float = 0,
+    unit: str = "line",
+    *,
+    duration_s: float = 0.0,
+    speed: float = 0.0,
+    frequency: int = 60,
+) -> int:
+    """Post a scroll wheel event (line/pixel unit), optionally smooth over `duration_s`.
+
+    - duration_s <= 0: single CGEvent (legacy behaviour).
+    - duration_s > 0: interpolate total (dy, dx) over ~duration_s seconds with cumulative rounding so the
+      sum of emitted integer deltas equals round(dy)/round(dx).
+    - speed > 0 and duration_s > 0: total distance magnitude = speed * duration_s (same unit/s), direction
+      is taken from the sign of (dy, dx); if both are zero nothing is sent.
+    Returns the number of CGEvent scroll events posted.
+    """
+    dy_f, dx_f = float(dy), float(dx)
+    dur = max(0.0, float(duration_s or 0.0))
+    spd = max(0.0, float(speed or 0.0))
+    if spd > 0.0 and dur > 0.0:
+        if dy_f == 0.0 and dx_f == 0.0:
+            return 0
+        mag = (dy_f * dy_f + dx_f * dx_f) ** 0.5
+        target = spd * dur
+        dy_f = dy_f / mag * target
+        dx_f = dx_f / mag * target
     u = Quartz.kCGScrollEventUnitPixel if unit == "pixel" else Quartz.kCGScrollEventUnitLine
-    ev = Quartz.CGEventCreateScrollWheelEvent(None, u, 2, int(dy), int(dx))
-    _post(ev)
+    if dur <= 0.0:
+        ev = Quartz.CGEventCreateScrollWheelEvent(None, u, 2, int(round(dy_f)), int(round(dx_f)))
+        _post(ev)
+        return 1
+    freq = max(1, min(240, int(frequency or 60)))
+    steps = max(1, int(round(dur * freq)))
+    interval = dur / steps
+
+    def _emit(step_dy: int, step_dx: int) -> None:
+        ev = Quartz.CGEventCreateScrollWheelEvent(None, u, 2, step_dy, step_dx)
+        _post(ev)
+
+    sent_dy = sent_dx = 0
+    posted = 0
+    for i in range(1, steps + 1):
+        want_dy = int(round(dy_f * i / steps))
+        want_dx = int(round(dx_f * i / steps))
+        step_dy, step_dx = want_dy - sent_dy, want_dx - sent_dx
+        sent_dy, sent_dx = want_dy, want_dx
+        if step_dy != 0 or step_dx != 0:
+            _emit(step_dy, step_dx)
+            posted += 1
+        if i < steps:
+            time.sleep(interval)
+    return posted
 
 
 def press_key(combo: str, hold_s: float = 0.03) -> None:

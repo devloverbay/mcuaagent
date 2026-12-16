@@ -356,6 +356,58 @@ class SpeculativeRunner:
                 steps_used += 1
                 prefix = f"step_{steps_used:03d}_try{retry}"
 
+                # ---- direct scroll/swipe step: no decision model needed; duration/speed from step or config `scroll.*`
+                if str(step.action_hint or "").lower() == "scroll":
+                    obs_before = next_obs or (obs0 if steps_used == 1 else None) or self._observe("before", steps_used, prefix + "_before")
+                    next_obs = None
+                    dy = step.scroll_dy if step.scroll_dy is not None else -10.0
+                    dx = step.scroll_dx if step.scroll_dx is not None else 0.0
+                    action = self.executor.scroll(dy, obs_before, dx=dx, duration_s=step.scroll_duration_s,
+                                                  speed=step.scroll_speed, unit=step.scroll_unit)
+                    self.timings["action_ms"] += int(action.latency_ms or 0)
+                    self._emit("action", step=steps_used, retry=retry, action=action, actions=[action])
+                    self.trace.save_json(prefix + "_action.json", action.to_dict())
+                    after = self._observe("after", steps_used, prefix + "_after") if action.result == "ok" else None
+                    verification = self.verifier.verify(step=step, plan=plan, before=obs_before, after=after, action=action,
+                                                        candidate=None, typed_text="", sent=False)
+                    self._emit("verify", step=steps_used, retry=retry, verification=verification)
+                    self.trace.save_json(prefix + "_verification.json", verification.to_dict())
+                    if not verification.passed:
+                        retry += 1
+                        force_restart = True
+                        self._rollback_speculation(cursor + 1, f"滚动校验失败: {verification.reason[:80]}")
+                        if retry > self.max_retry:
+                            new_plan = self._replan(plan, task, after or obs_before, history,
+                                                    f"步骤「{step.instruction}」滚动校验失败：{verification.reason}")
+                            if new_plan is None:
+                                return self._finish(result, "FAILED", detail="滚动校验未通过", reason=verification.reason,
+                                                    attribution="EXEC_FAIL", steps_used=steps_used)
+                            plan, retry, next_obs, force_restart = new_plan, 0, None, True
+                        else:
+                            next_obs = None
+                        continue
+                    history.append(_hist(step, action="scroll", choice=str(action.text or ""), passed=True,
+                                         rule=verification.rule.status, reason=verification.reason, source="plan_scroll"))
+                    retry = 0
+                    if cursor >= len(plan.steps) - 1 and plan.done_rule and after is not None and self._judge_rule_done(plan, after, steps_used):
+                        return self._finish(result, "SUCCESS", detail="任务完成（动作后规则校验满足 done_rule）",
+                                            reason="rule_done satisfied after action", steps_used=steps_used, done_source="rule")
+                    plan.advance()
+                    next_obs = after
+                    # scrolling changes the visible viewport: old future predictions are stale -> fresh window from real obs
+                    if self.engine is not None:
+                        self.engine.cancel_from(int(plan.cursor))
+                        ncursor = int(plan.cursor)
+                        if ncursor < len(plan.steps):
+                            ns = plan.steps[ncursor]
+                            ncan = self.builder.build(after, ns.instruction) if after is not None and after.screenshot is not None else []
+                            nm = render_marks(after.screenshot, ncan) if after is not None and after.screenshot is not None else None
+                            nurl = data_url_from_pil(nm, max_side=self.image_max_side) if nm is not None else ""
+                            self.engine.ensure(task=task, plan=plan, history=history[-self.history_for_llm:], obs_summary=summarize_obs(after),
+                                               cursor=ncursor, candidates=ncan, image_data_url=nurl, force_restart=True)
+                            force_restart = False
+                    continue
+
                 # ---- direct open_app: no decision model needed; look-ahead window is still kept warm
                 if step.action_hint == "open_app" and step.app_target:
                     obs_before = next_obs or (obs0 if steps_used == 1 else None) or self._observe("before", steps_used, prefix + "_before")

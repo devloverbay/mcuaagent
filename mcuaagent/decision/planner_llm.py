@@ -19,7 +19,7 @@ from ..models import Plan, PlanStep
 from .client_2b import _maybe_json
 
 ALLOWED_DONE_CHECKS = {"app", "window_title_contains", "text_visible", "ax_value_contains", "element_exists"}
-ALLOWED_ACTION_HINTS = {"click", "open_app", "type_and_send", "type_and_enter", "send"}
+ALLOWED_ACTION_HINTS = {"click", "open_app", "scroll", "type_and_send", "type_and_enter", "send"}
 
 
 class LLMError(Exception):
@@ -194,6 +194,8 @@ class LLMPlanner:
             "2) 需要在该步输入文字时 need_text=true，并在 text_intent 描述要输入什么。\n"
             "3) action_hint 取值：click（默认，点击某个控件；若 need_text=true 表示点击输入框后输入文字，不按回车）、"
             "open_app（打开/切到某应用，必须给 app_target=应用名或 bundle id）、"
+            "scroll（滚动/滑动页面或列表：给 scroll_dy 和可选 scroll_dx，负 dy=向下滚动、正 dy=向上滚动；"
+            "可选 scroll_duration_s（秒）、scroll_speed（单位/秒，>0 时总距离=速度×时间）、scroll_unit=line|pixel；不填则用配置默认值）、"
             "type_and_enter（点击输入框后输入文字并按回车提交，仅用于地址栏/搜索框/表单/日程标题等非消息场景，need_text=true）、"
             "type_and_send（点击输入框后输入文字并按回车发送聊天/邮件消息，need_text=true，会触发发送白名单安全检查）、"
             "send（只按回车或点击发送，仅用于聊天/邮件发送）。不要把地址栏、搜索框、日历标题、备忘录正文标成 type_and_send/send。\n"
@@ -262,6 +264,29 @@ class LLMPlanner:
                     text_intent = text_intent.strip() or None
                 else:
                     text_intent = None
+
+                def _opt_f(name):
+                    v = s.get(name)
+                    try:
+                        return float(v) if v is not None and v != "" else None
+                    except (TypeError, ValueError):
+                        return None
+
+                scroll_dy = scroll_dx = scroll_dur = scroll_spd = None
+                scroll_unit = None
+                if hint == "scroll":
+                    scroll_dy = _opt_f("scroll_dy")
+                    scroll_dx = _opt_f("scroll_dx")
+                    if scroll_dy is None and scroll_dx is None:
+                        scroll_dy = -10.0  # default: scroll down 10 lines
+                    scroll_dur = _opt_f("scroll_duration_s")
+                    scroll_spd = _opt_f("scroll_speed")
+                    if scroll_dur is not None:
+                        scroll_dur = max(0.0, scroll_dur)
+                    if scroll_spd is not None:
+                        scroll_spd = max(0.0, scroll_spd)
+                    su = str(s.get("scroll_unit") or "").strip().lower()
+                    scroll_unit = su if su in ("line", "pixel") else None
                 steps.append(
                     PlanStep(
                         id=len(steps) + 1,
@@ -271,6 +296,9 @@ class LLMPlanner:
                         action_hint=hint,
                         app_target=app_target,
                         expect=expect,
+                        scroll_dy=scroll_dy, scroll_dx=scroll_dx,
+                        scroll_duration_s=scroll_dur, scroll_speed=scroll_spd,
+                        scroll_unit=scroll_unit,
                     )
                 )
         if not steps:

@@ -374,12 +374,18 @@ class PlanStep:
     instruction: str
     need_text: bool = False
     text_intent: Optional[str] = None
-    action_hint: str = "click"  # click | open_app | type_and_send | send
+    action_hint: str = "click"  # click | open_app | scroll | type_and_enter | type_and_send | send
     app_target: Optional[str] = None  # for open_app: app name or bundle id
     expect: Optional[dict] = None  # verification expectation, e.g. {"type": "window_title_contains", "value": "张三"}
+    # scroll/swipe parameters (action_hint == "scroll"); None -> use config `scroll.*` defaults
+    scroll_dy: Optional[float] = None  # 负=向下滚，正=向上滚；若设置 speed>0 则仅用其符号定方向
+    scroll_dx: Optional[float] = None  # 水平方向
+    scroll_duration_s: Optional[float] = None  # 持续时间秒；None=配置默认
+    scroll_speed: Optional[float] = None  # 速度（unit/s）；>0 时总距离 = speed × duration_s；None=配置默认
+    scroll_unit: Optional[str] = None  # line | pixel；None=配置默认
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "id": self.id,
             "instruction": self.instruction,
             "need_text": self.need_text,
@@ -388,9 +394,23 @@ class PlanStep:
             "app_target": self.app_target,
             "expect": self.expect,
         }
+        if self.action_hint == "scroll":
+            out.update({
+                "scroll_dy": self.scroll_dy, "scroll_dx": self.scroll_dx,
+                "scroll_duration_s": self.scroll_duration_s, "scroll_speed": self.scroll_speed,
+                "scroll_unit": self.scroll_unit,
+            })
+        return out
 
     @classmethod
     def from_dict(cls, d: dict, default_id: int = 1) -> "PlanStep":
+        def _opt_f(name):
+            v = d.get(name)
+            try:
+                return float(v) if v is not None and v != "" else None
+            except (TypeError, ValueError):
+                return None
+
         return cls(
             id=int(d.get("id", default_id)),
             instruction=str(d.get("instruction", "")).strip(),
@@ -399,6 +419,9 @@ class PlanStep:
             action_hint=str(d.get("action_hint") or "click"),
             app_target=d.get("app_target"),
             expect=d.get("expect") if isinstance(d.get("expect"), dict) else None,
+            scroll_dy=_opt_f("scroll_dy"), scroll_dx=_opt_f("scroll_dx"),
+            scroll_duration_s=_opt_f("scroll_duration_s"), scroll_speed=_opt_f("scroll_speed"),
+            scroll_unit=(str(d.get("scroll_unit")).lower() if d.get("scroll_unit") in ("line", "pixel") else None),
         )
 
 

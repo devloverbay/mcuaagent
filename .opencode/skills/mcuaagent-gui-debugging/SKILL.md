@@ -99,6 +99,17 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
 - OCR sparse trigger excludes Dock and menu bar roles; candidate builder demotes menu bar items
   unless instruction contains `菜单 / menu / 退出 / 偏好设置 / 关于本机 / 全屏`.
 - Text entry: `execution.select_all_before_type: true` presses ⌘A before paste to replace leftovers.
+- Scroll/swipe (`action_hint: scroll` or CLI `mcuaagent scroll`):
+  - config `scroll.unit` (`line|pixel`), `scroll.duration_s` (default 0.35s, 0=single event),
+    `scroll.speed` (>0: total distance = speed × duration_s along sign(dy, dx); 0=use dy/dx),
+    `scroll.frequency` (default 60 Hz); env `MCUAAGENT_SCROLL_*` override.
+  - plan step fields: `scroll_dy` (negative=down, positive=up), `scroll_dx`, `scroll_duration_s`,
+    `scroll_speed`, `scroll_unit`. Defaults if omitted: dy=-10, rest from config.
+  - `mac_input.scroll()` interpolates via cumulative rounding over duration (smooth CGEvent stream).
+  - Scrolling changes the viewport: after a verified scroll the runner cancels stale look-ahead
+    predictions and starts a fresh window from the post-scroll observation.
+  - Direct CLI: `mcuaagent scroll --dy -20 --duration 0.6 --speed 40 --unit line`
+    (`--speed 0` uses dy/dx as total; `--no-move` skips observation/window centering).
 
 ## 5. Debug commands / evidence collection
 

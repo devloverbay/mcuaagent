@@ -121,6 +121,10 @@ _ENV_OVERRIDES: dict[str, tuple[str, type]] = {
     "MCUAAGENT_PLAN_SHORTCUT_STEPS": ("runtime.plan_shortcut_steps", bool),
     "MCUAAGENT_PLAN_DIRECT_TYPING": ("runtime.plan_direct_typing", bool),
     "MCUAAGENT_SELECT_ALL_BEFORE_TYPE": ("execution.select_all_before_type", bool),
+    "MCUAAGENT_SCROLL_UNIT": ("scroll.unit", str),
+    "MCUAAGENT_SCROLL_DURATION_S": ("scroll.duration_s", float),
+    "MCUAAGENT_SCROLL_SPEED": ("scroll.speed", float),
+    "MCUAAGENT_SCROLL_FREQUENCY": ("scroll.frequency", int),
 }
 
 

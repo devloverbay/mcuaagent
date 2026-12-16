@@ -55,3 +55,10 @@ llm:
 
 execution:
   select_all_before_type: true
+
+scroll:
+  # 滑动/滚轮默认参数；计划步骤的 scroll_duration_s / scroll_speed 或 CLI `mcuaagent scroll --duration --speed` 可覆盖
+  unit: line
+  duration_s: 0.35     # 滑动持续时间（秒）；0 = 单次立即滚动
+  speed: 0             # 速度（unit/s）；>0 时总距离 = speed × duration_s，方向由 dy/dx 符号决定
+  frequency: 60        # 平滑事件频率 Hz

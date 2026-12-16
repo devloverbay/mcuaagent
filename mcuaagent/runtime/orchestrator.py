@@ -508,12 +508,13 @@ class Orchestrator:
             # Direct open_app only for a not-yet-completed subgoal; once the plan is finished the
             # iteration is a completion check (rule_done / 2B done) and never repeats a direct step.
             is_direct = (not finished) and bool(step.action_hint == "open_app" and step.app_target)
+            is_scroll = (not finished) and str(getattr(step, "action_hint", "") or "").lower() == "scroll"
 
             # ---- consume carried next-step state (must match plan version / step / non-direct step)
             pend: Optional[dict] = None
             if pending is not None:
                 valid_pend = (
-                    (not is_direct) and pending.get("plan_version") == ctx.plan.version
+                    (not is_direct) and (not is_scroll) and pending.get("plan_version") == ctx.plan.version
                     and pending.get("step_no") == ctx.step_no and pending.get("step_id") == getattr(step, "id", None)
                     and isinstance(pending.get("decision"), Decision) and pending.get("obs") is not None
                 )
@@ -570,6 +571,13 @@ class Orchestrator:
                 emit("route", step=ctx.step_no, route=route)
                 if obs is not None and obs.screenshot is not None:
                     emit("preview", image=obs.screenshot, step=ctx.step_no, caption=f"step {ctx.step_no} · 直接执行：{step.instruction[:36]}")
+            elif is_scroll:
+                route = RouteResult(kind="choice", source="plan_scroll", choice="scroll",
+                                    reason=f"计划子步骤要求滚动/滑动（{step.instruction[:40]}）")
+                self.trace.save_json(prefix + "_route.json", {**route.to_dict(), "rule_done": False, "high_risk": False})
+                emit("route", step=ctx.step_no, route=route, candidates=[])
+                if obs is not None and obs.screenshot is not None:
+                    emit("preview", image=obs.screenshot, step=ctx.step_no, caption=f"step {ctx.step_no} · 滑动：{step.instruction[:36]}")
             else:
                 if obs is None or obs.screenshot is None:  # defensive: non-direct steps always require an observation
                     return self._finish(result, "FAILED", detail="观测失败", reason=str(obs_error), attribution="OBS_ERROR",
@@ -716,7 +724,7 @@ class Orchestrator:
             if route.consumed_fallback:
                 ctx.fallback_used += 1
             candidate: Optional[Candidate] = None
-            if not is_direct:
+            if not is_direct and not is_scroll:
                 # grid visual grounding returns a synthetic click candidate that is not part of the AX/OCR list
                 candidate = getattr(route, "candidate", None) or next((c for c in candidates if c.id == route.choice), None)
                 if candidate is None:
@@ -785,6 +793,12 @@ class Orchestrator:
                 t_act = time.perf_counter()
                 if is_direct:
                     action = self.executor.open_app(step.app_target or "", step, ctx.plan, before)
+                    step_actions.append(action)
+                elif is_scroll:
+                    dy = step.scroll_dy if step.scroll_dy is not None else -10.0
+                    dx = step.scroll_dx if step.scroll_dx is not None else 0.0
+                    action = self.executor.scroll(dy, before, dx=dx, duration_s=step.scroll_duration_s,
+                                                  speed=step.scroll_speed, unit=step.scroll_unit)
                     step_actions.append(action)
                 else:
                     if is_direct_type:
