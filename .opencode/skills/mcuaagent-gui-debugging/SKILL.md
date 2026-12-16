@@ -51,6 +51,7 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
 
 | Symptom | Likely cause / fix |
 | --- | --- |
+| `open -a: Unable to find application named 'WPS Office'` (but WPS is installed) | Bundle filename is `/Applications/wpsoffice.app` (bundle id `com.kingsoft.wpsoffice.mac`; Spotlight `kMDItemDisplayName` = "WPS Office", Info.plist CFBundleDisplayName is only `wpsoffice`). Fixed via WPS aliases in `configs/default.yaml` + `apps._find_installed_app_path()` fallback (Info.plist names + Spotlight `mdfind` display name → `open -a <path>`). Inspect app: `defaults read /Applications/foo.app/Contents/Info CFBundleDisplayName CFBundleIdentifier; mdls -name kMDItemDisplayName /Applications/foo.app`. |
 | GUI header says `2B @ api.om-agent.cn` even with DeepSeek profile | Old GUI binary or stale header; check `task.json config.decision.api`. Controller header now shows `DeepSeek 决策 · 超前推理窗口×N`. Restart GUI with `-c`. |
 | Nothing happens after typing URL / title then Enter | Planner marked step `type_and_send`; SafetyGuard blocked Return with `send_no_whitelist`. Fix: planner must use `type_and_enter` for URL/search/calendar/notes; only chat/mail uses `type_and_send`/`send`. Trace: `step_*_action_final.json` (`safety_rule: send_no_whitelist`). |
 | Log only shows first action, hides type/Enter failure | Runner must emit full chain `actions=[action, final_action]`; verify `step_*_action_final.json`. |

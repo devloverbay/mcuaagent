@@ -311,6 +311,11 @@ apps:
     Chrome: {bundle: "com.google.Chrome", name: "Google Chrome"}
     "Google Chrome": {bundle: "com.google.Chrome", name: "Google Chrome"}
     谷歌浏览器: {bundle: "com.google.Chrome", name: "Google Chrome"}
+    WPS: {bundle: "com.kingsoft.wpsoffice.mac", name: "wpsoffice"}
+    wps: {bundle: "com.kingsoft.wpsoffice.mac", name: "wpsoffice"}
+    wpsoffice: {bundle: "com.kingsoft.wpsoffice.mac", name: "wpsoffice"}
+    金山WPS: {bundle: "com.kingsoft.wpsoffice.mac", name: "wpsoffice"}
+    WPS Office: {bundle: "com.kingsoft.wpsoffice.mac", name: "wpsoffice"}
     终端: {bundle: "com.apple.Terminal", name: "Terminal"}
     Terminal: {bundle: "com.apple.Terminal", name: "Terminal"}
     文本编辑: {bundle: "com.apple.TextEdit", name: "TextEdit"}

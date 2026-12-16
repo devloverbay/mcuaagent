@@ -1,9 +1,77 @@
 """App launching / resolving helpers (NSWorkspace via `open`, bundle aliases)."""
 from __future__ import annotations
 
+import os
+import plistlib
 import subprocess
 import time
 from typing import Any, Optional
+
+_APP_INDEX_CACHE: dict[str, str] = {}
+
+
+def _app_name_index() -> dict[str, str]:
+    """Case-insensitive map of installed app bundle/display/executable names -> .app path.
+
+    Handles apps whose bundle filename differs from the display name (e.g. /Applications/wpsoffice.app
+    with CFBundleDisplayName "WPS Office": `open -a "WPS Office"` fails, `open -a /Applications/wpsoffice.app` works).
+    """
+    if _APP_INDEX_CACHE:
+        return _APP_INDEX_CACHE
+    roots = ["/Applications", os.path.expanduser("~/Applications"), "/System/Applications",
+             "/System/Applications/Utilities"]
+    for root in roots:
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.lower().endswith(".app"):
+                continue
+            path = os.path.join(root, entry)
+            names = {entry[:-4]}
+            try:
+                with open(os.path.join(path, "Contents", "Info.plist"), "rb") as f:
+                    info = plistlib.load(f)
+                for key in ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"):
+                    v = info.get(key)
+                    if isinstance(v, str) and v.strip():
+                        names.add(v.strip())
+            except Exception:
+                pass
+            for nm in names:
+                key = nm.strip().lower()
+                if key and key not in _APP_INDEX_CACHE:
+                    _APP_INDEX_CACHE[key] = path
+    return _APP_INDEX_CACHE
+
+
+def _find_installed_app_path(target: str) -> Optional[str]:
+    t = (target or "").strip().lower()
+    if not t:
+        return None
+    idx = _app_name_index()
+    if t in idx:
+        return idx[t]
+    # try stripping common suffixes like ".app"
+    if t.endswith(".app") and t[:-4] in idx:
+        return idx[t[:-4]]
+    # Spotlight metadata has localized display names (e.g. /Applications/wpsoffice.app -> kMDItemDisplayName "WPS Office")
+    try:
+        q = (target or "").strip().replace("'", "\\'")
+        if q:
+            proc = subprocess.run(
+                ["mdfind", f"kMDItemDisplayName == '{q}'c && kMDItemContentType == 'com.apple.application-bundle'"],
+                capture_output=True, text=True, timeout=2.5,
+            )
+            for line in (proc.stdout or "").splitlines():
+                p = line.strip()
+                if p.endswith(".app") and os.path.isdir(p):
+                    _APP_INDEX_CACHE[t] = p
+                    return p
+    except Exception:
+        pass
+    return None
 
 
 def _aliases(cfg: Any) -> dict:
@@ -59,6 +127,14 @@ def open_app(cfg: Any, target: str, timeout_s: float = 6.0) -> tuple[bool, str, 
         attempts.append(("open -a", ["open", "-a", t["name"]]))
     if t["bundle"]:
         attempts.append(("open -b", ["open", "-b", t["bundle"]]))
+    # fallback: locate installed .app by display/bundle-file name (e.g. "WPS Office" -> /Applications/wpsoffice.app)
+    for nm in (t["name"], t["raw"]):
+        p = _find_installed_app_path(nm) if nm else None
+        if p:
+            item = ("open -a(path)", ["open", "-a", p])
+            if item not in attempts:
+                attempts.append(item)
+            break
     if not attempts:
         attempts.append(("open -a", ["open", "-a", t["raw"]]))
     last_err = ""
