@@ -157,6 +157,11 @@ def _plan_signature(plan: Plan) -> str:
                       ensure_ascii=False, sort_keys=True)
 
 
+def _hint_sig(hint: Any) -> str:
+    h = hint if isinstance(hint, dict) else {}
+    return f"{normalize_action(h.get('action'))}|{str(h.get('target') or '')}|{str(h.get('text') or '')}|{str(h.get('keys') or '')}"
+
+
 def _hist_entry(rec: dict) -> dict:
     hint = rec.get("hint") or {}
     return {
@@ -1021,7 +1026,14 @@ class HintPipelineRunner:
                                     await pf_task
                                 except (asyncio.CancelledError, Exception):
                                     pass
-                            if pf and pf.get("usable"):
+                            pf_pred = (pf or {}).get("pred") if isinstance(pf, dict) else None
+                            pf_hint = pf_pred.get("hint") if isinstance(pf_pred, dict) else None
+                            # A speculative prefetch sees the pre-action screenshot; it often repeats the hint just
+                            # executed verbatim (e.g. type_and_enter the same URL again). Never replay the just-
+                            # succeeded action blindly — fall back to a live Predictor call on the fresh screenshot.
+                            duplicate = bool(pf and pf.get("usable") and isinstance(pf_hint, dict)
+                                             and _hint_sig(pf_hint) == _hint_sig(hint))
+                            if pf and pf.get("usable") and not duplicate:
                                 spec_pred = pf.get("pred")
                                 lat = int(pf.get("latency_ms", 0) or 0)
                                 # how much of the predictor latency overlapped with execution/action/obs
@@ -1034,13 +1046,13 @@ class HintPipelineRunner:
                                 self.timings["prefetch_misses"] += 1
                                 if pf_timeout:
                                     self._note(f"  [spec] 超前预测等待超过 {self.prefetch_wait_ms}ms 仍未完成 → 取消，改用真实截图同步问 Predictor")
+                                elif duplicate:
+                                    self._note("  [spec] 超前预测重复了刚成功的动作（旧截图预取）→ 丢弃，改用真实截图同步问 Predictor")
+                                elif isinstance(pf_pred, dict) and pf_pred.get("task_complete") and not pf_pred.get("needs_replan"):
+                                    spec_complete_candidate = True
+                                    self._note("  [spec] 超前预测指向任务完成；下一步先用真实截图做本地 done_rule 校验（通过则免去最后一次 Predictor 等待）")
                                 else:
-                                    pf_pred = (pf or {}).get("pred") if isinstance(pf, dict) else None
-                                    if isinstance(pf_pred, dict) and pf_pred.get("task_complete") and not pf_pred.get("needs_replan"):
-                                        spec_complete_candidate = True
-                                        self._note("  [spec] 超前预测指向任务完成；下一步先用真实截图做本地 done_rule 校验（通过则免去最后一次 Predictor 等待）")
-                                    else:
-                                        self._note("  [spec] 超前预测未得到可复用的下一步 hint（完成/重规划/无效），改用真实截图同步问 Predictor")
+                                    self._note("  [spec] 超前预测未得到可复用的下一步 hint（完成/重规划/无效），改用真实截图同步问 Predictor")
                         else:
                             if not pf_task.done():
                                 pf_task.cancel()

@@ -32,6 +32,10 @@ MODIFIER_FLAGS = {
     "ctrl": Quartz.kCGEventFlagMaskControl,
     "control": Quartz.kCGEventFlagMaskControl,
 }
+# Virtual keycodes of the modifier keys themselves (for explicit modifier keyDown/keyUp + flagsChanged events)
+MODIFIER_KEYCODES = {
+    "cmd": 55, "command": 55, "shift": 56, "alt": 58, "option": 58, "opt": 58, "ctrl": 59, "control": 59,
+}
 
 
 class InputError(Exception):
@@ -42,21 +46,29 @@ def _post(event) -> None:
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
 
-def parse_key(combo: str) -> tuple[int, int]:
-    """'cmd+v' / 'return' / 'shift+tab' -> (keycode, flags)."""
+def _parse_combo(combo: str) -> tuple[int, int, list[str]]:
     parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
     if not parts:
         raise InputError("空按键")
     key = parts[-1]
     key = KEY_ALIASES.get(key, key)
     flags = 0
+    mods: list[str] = []
     for m in parts[:-1]:
         if m not in MODIFIER_FLAGS:
             raise InputError(f"不支持的修饰键: {m}")
         flags |= MODIFIER_FLAGS[m]
+        if m not in mods:
+            mods.append(m)
     if key not in KEYCODES:
         raise InputError(f"不支持的按键: {key}")
-    return KEYCODES[key], flags
+    return KEYCODES[key], flags, mods
+
+
+def parse_key(combo: str) -> tuple[int, int]:
+    """'cmd+v' / 'return' / 'shift+tab' -> (keycode, flags)."""
+    keycode, flags, _ = _parse_combo(combo)
+    return keycode, flags
 
 
 def mouse_move(x: float, y: float, settle: float = 0.025) -> None:
@@ -264,16 +276,44 @@ def scroll(
 
 
 def press_key(combo: str, hold_s: float = 0.03) -> None:
-    keycode, flags = parse_key(combo)
-    down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
+    """Post a synthetic key chord with explicit modifier keyDown/keyUp events.
+
+    Important: posting only keyDown/keyUp for the main key with Command flags (e.g. cmd+v) leaves the
+    WindowServer/AppKit modifier state showing Command held. The next plain `return` then becomes Cmd+Return
+    (in Safari address bar that opens the URL in a NEW TAB while leaving the current tab on the start page!)
+    and plain typing/shortcuts can misbehave. So we post real modifier key events down/up around the chord and
+    end with an explicit flags-cleared modifier keyUp.
+    """
+    keycode, flags, mods = _parse_combo(combo)
+    src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    acc = 0
+    for m in mods:
+        acc |= MODIFIER_FLAGS[m]
+        ev = Quartz.CGEventCreateKeyboardEvent(src, MODIFIER_KEYCODES[m], True)
+        Quartz.CGEventSetFlags(ev, acc)
+        _post(ev)
+        time.sleep(0.008)
+    down = Quartz.CGEventCreateKeyboardEvent(src, keycode, True)
     if flags:
         Quartz.CGEventSetFlags(down, flags)
     _post(down)
     time.sleep(hold_s)
-    up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
+    up = Quartz.CGEventCreateKeyboardEvent(src, keycode, False)
     if flags:
         Quartz.CGEventSetFlags(up, flags)
     _post(up)
+    rem = flags
+    for m in reversed(mods):
+        rem &= ~MODIFIER_FLAGS[m]
+        ev = Quartz.CGEventCreateKeyboardEvent(src, MODIFIER_KEYCODES[m], False)
+        Quartz.CGEventSetFlags(ev, rem)
+        _post(ev)
+        time.sleep(0.008)
+    if mods:
+        # extra flags-cleared flagsChanged event to make sure no synthetic modifier remains stuck
+        ev = Quartz.CGEventCreateKeyboardEvent(src, MODIFIER_KEYCODES[mods[0]], False)
+        Quartz.CGEventSetFlags(ev, 0)
+        _post(ev)
 
 
 def type_unicode(text: str, chunk_size: int = 16, settle: float = 0.01) -> None:

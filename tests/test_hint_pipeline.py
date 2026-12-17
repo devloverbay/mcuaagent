@@ -588,6 +588,42 @@ def test_speculative_prefetch_runs_next_predictor_in_parallel_and_hides_wait(tmp
     assert runner.timings["prefetch_hidden_ms"] >= 0
 
 
+def test_speculative_prefetch_duplicating_just_succeeded_hint_is_discarded(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((200, 200, 240, 240), fill=(0, 0, 0))
+    plan = Plan(goal="点击", steps=[PlanStep(1, "点击按钮", action_hint="click")], done_rule={})
+    hint = {"action": "click", "target": "按钮", "confidence": 0.9}
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "点击", "hint": hint},
+        # stale-screen prefetch repeats the exact same action -> must be discarded, not replayed blind
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": True,
+         "reason": "重复", "hint": dict(hint)},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "真实截图确认完成", "hint": None},
+    ])
+    execution = _FakeExecution([{"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+                                 "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__speculative_prefetch=True,
+                   hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__recheck_delay_ms=0,
+                   hint_pipeline__pixel_diff_threshold=0.004, logging__runs_dir=str(tmp_path))
+    events = []
+    runner = HintPipelineRunner(cfg, planner=_FakePlanner(plan=plan), executor=executor, safety=_FakeSafety(),
+                                on_event=lambda k, d: events.append((k, d)), runs_dir=str(tmp_path),
+                                predictor_client=predictor, execution_client=execution,
+                                capture_fn=lambda cfg, phase: _screen_obs(img0 if phase == "initial" else img1, phase=phase))
+    result = runner.run("点击")
+    assert result.status == "SUCCESS"
+    assert len(executor.clicks) == 1 and len(execution.calls) == 1  # duplicate hint was not re-executed
+    assert runner.timings["prefetch_hits"] == 0 and runner.timings["prefetch_misses"] == 1
+    assert runner.timings["predictor_calls"] == 2  # live hint + live completion after duplicate discard
+    notes = "\n".join(str(d.get("text", "")) for k, d in events if k == "note")
+    assert "重复了刚成功的动作" in notes
+
+
 def test_speculative_completion_can_skip_final_predictor_wait_when_done_rule_passes(tmp_path):
     img0 = make_image(color=(255, 255, 255), size=(500, 500))
     img1 = img0.copy()
