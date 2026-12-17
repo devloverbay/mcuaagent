@@ -51,6 +51,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         self._last_info = {}
         self._last_status_text = "空闲"
         self._last_log_line = ""
+        self._last_bubble_text = ""
         self._run_kind = "speaking"
         self._call_mode = False
         self._hud_suspended = False
@@ -178,10 +179,6 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
                     self._run_kind = new_kind
                     if self.call_hud is not None and self.call_hud.isVisible():
                         self.call_hud.set_kind(new_kind)
-            if self.call_hud is not None and self.call_hud.isVisible() and self._call_mode:
-                if not line.startswith(("[obs]", "[verify]", "[spec]", "MCUAAgent v", "1)", "2)", "3)", "4)", "trace：")):
-                    short = line[:180] + ("…" if len(line) > 180 else "")
-                    self.call_hud.set_bubble(short)
 
     def ui_apply_preview(self, caption: str, png: bytes):
         try:
@@ -218,6 +215,31 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         if img is not None:
             btn.setImage_(img)
         btn.setToolTip_(f"MCUAAgent · {tooltip}")
+
+    @staticmethod
+    def _result_bubble_message(state: str, info: dict, text: str, result: dict) -> str:
+        """AI response bubble text: only the final assistant/task result message, never raw logs."""
+        reason = str(result.get("reason") or "").strip()
+        detail = str(result.get("detail") or "").strip()
+        if reason.startswith("task_complete:"):
+            reason = reason[len("task_complete:"):].strip()
+        if state == "SUCCESS":
+            msg = reason or detail or "任务已完成"
+            if msg.lower() == "done_rule satisfied on post-action screenshot":
+                msg = "任务完成（本地 done_rule 校验）"
+            return msg[:220]
+        if state == "FAILED":
+            msg = reason or detail or "任务失败"
+            return msg[:220]
+        if state == "PAUSED":
+            return (reason or detail or "任务已暂停")[:220]
+        if state == "ABORTED":
+            return "已停止当前任务"
+        if state == "ERROR":
+            return ("运行异常：" + str(info.get("error", ""))[:180]).strip()
+        if state == "DRY_DONE":
+            return "dry-run 完成（未执行任何动作）"
+        return ""
 
     def ui_apply_state(self, state: str, info: dict):
         state = state or "idle"
@@ -264,11 +286,13 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         running = state == "running"
         if running:
             self._run_kind = "speaking"
+            self._last_bubble_text = ""
             if self._call_mode and self.call_hud is not None and not self._hud_suspended:
                 self.call_hud.show_running(task=str(info.get("task", "") or ""), kind=self._run_kind)
-        elif self._call_mode and self.call_hud is not None and self.call_hud.isVisible() and not self._hud_suspended:
-            bubble = self._last_log_line[:180] if self._last_log_line else text
-            self.call_hud.set_done(state, text, bubble)
+        elif state in ("SUCCESS", "FAILED", "PAUSED", "ABORTED", "ERROR", "DRY_DONE"):
+            self._last_bubble_text = self._result_bubble_message(state, info, text, result)
+            if self._call_mode and self.call_hud is not None and self.call_hud.isVisible() and not self._hud_suspended:
+                self.call_hud.set_done(state, text, self._last_bubble_text)
         if self.status_label is not None:
             self.status_label.setStringValue_(text)
             self.status_label.setTextColor_(color)
@@ -676,8 +700,6 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         if not task or self.controller is None:
             return
         if self.controller.busy:
-            if self.call_hud is not None:
-                self.call_hud.set_bubble("正在执行当前任务，请稍候或点击 orb 停止…")
             return
         self._call_mode = True
         self._hud_suspended = False
@@ -687,18 +709,14 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         except Exception:
             dry = False
         started = self.controller.run_task(task, dry_run=dry)
-        if started:
-            if self.call_hud is not None:
-                # collapse/hide the key input capsule immediately so the agent gets keyboard focus back
-                self.call_hud.show_running(task=task, kind="speaking")
-        elif self.call_hud is not None:
-            self.call_hud.set_bubble("无法开始任务，请检查输入或配置")
+        if started and self.call_hud is not None:
+            # switch to running HUD immediately; input capsule stays visible (user can collapse manually)
+            # but resigns key focus so the agent gets keyboard events back
+            self.call_hud.show_running(task=task, kind="speaking")
 
     def _call_orb_clicked(self):
         if self.controller is not None and self.controller.busy:
             self.controller.stop()
-            if self.call_hud is not None and self.call_hud.isVisible():
-                self.call_hud.set_bubble("已请求停止，当前步骤结束后退出…")
         else:
             if self.call_hud is not None:
                 self.call_hud.hide()
@@ -712,8 +730,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             self.call_hud.show_running(task=str(self._last_info.get("task", "") or ""),
                                        kind=self._run_kind or "speaking")
         elif self._last_state in ("SUCCESS", "FAILED", "PAUSED", "ABORTED", "ERROR", "DRY_DONE"):
-            self.call_hud.show_done(self._last_state, self._last_status_text,
-                                    self._last_log_line[:180] if self._last_log_line else self._last_status_text)
+            self.call_hud.show_done(self._last_state, self._last_status_text, self._last_bubble_text)
         else:
             self.call_hud.show_waiting(initial_text="")
 

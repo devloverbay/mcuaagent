@@ -943,26 +943,31 @@ class HudIconButton(AppKit.NSButton):
             path.fill()
         cx, cy = w / 2.0, h / 2.0
         sc = min(w, h) / 28.0
+
+        def yy(v: float) -> float:
+            # NSButton is flipped (y grows downward), so invert the icon's y offsets
+            return cy - float(v) * sc
+
         col = rgba(1, 1, 1, 0.95 if enabled else 0.35)
         col.setStroke()
         col.setFill()
         try:
             if icon == "chevron_down":
                 p = AppKit.NSBezierPath.bezierPath()
-                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.2 * sc, cy + 1.8 * sc))
-                p.lineToPoint_(AppKit.NSMakePoint(cx, cy - 2.4 * sc))
-                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.2 * sc, cy + 1.8 * sc))
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.2 * sc, yy(1.8)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx, yy(-2.4)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.2 * sc, yy(1.8)))
                 p.setLineWidth_(1.9 * sc)
                 p.setLineCapStyle_(AppKit.NSLineCapStyleRound)
                 p.setLineJoinStyle_(AppKit.NSLineJoinStyleRound)
                 p.stroke()
             elif icon == "arrow_up":
                 p = AppKit.NSBezierPath.bezierPath()
-                p.moveToPoint_(AppKit.NSMakePoint(cx, cy - 5.4 * sc))
-                p.lineToPoint_(AppKit.NSMakePoint(cx, cy + 5.2 * sc))
-                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.2 * sc, cy + 1.2 * sc))
-                p.lineToPoint_(AppKit.NSMakePoint(cx, cy + 5.4 * sc))
-                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.2 * sc, cy + 1.2 * sc))
+                p.moveToPoint_(AppKit.NSMakePoint(cx, yy(-5.4)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx, yy(5.2)))
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.2 * sc, yy(1.2)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx, yy(-5.4)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.2 * sc, yy(1.2)))
                 p.setLineWidth_(2.0 * sc)
                 p.setLineCapStyle_(AppKit.NSLineCapStyleRound)
                 p.setLineJoinStyle_(AppKit.NSLineJoinStyleRound)
@@ -975,20 +980,20 @@ class HudIconButton(AppKit.NSButton):
                 for gx in (-5.0, -1.7, 1.7, 5.0):
                     for gy in (1.1, -1.6):
                         dot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
-                            AppKit.NSMakeRect(cx + gx * sc - 0.85 * sc, cy + gy * sc - 0.85 * sc, 1.7 * sc, 1.7 * sc))
+                            AppKit.NSMakeRect(cx + gx * sc - 0.85 * sc, yy(gy) - 0.85 * sc, 1.7 * sc, 1.7 * sc))
                         dot.fill()
                 sp = AppKit.NSBezierPath.bezierPath()
-                sp.moveToPoint_(AppKit.NSMakePoint(cx - 3.4 * sc, cy - 3.5 * sc))
-                sp.lineToPoint_(AppKit.NSMakePoint(cx + 3.4 * sc, cy - 3.5 * sc))
+                sp.moveToPoint_(AppKit.NSMakePoint(cx - 3.4 * sc, yy(-3.5)))
+                sp.lineToPoint_(AppKit.NSMakePoint(cx + 3.4 * sc, yy(-3.5)))
                 sp.setLineWidth_(1.45 * sc)
                 sp.setLineCapStyle_(AppKit.NSLineCapStyleRound)
                 sp.stroke()
             elif icon == "xmark":
                 p = AppKit.NSBezierPath.bezierPath()
-                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.0 * sc, cy - 4.0 * sc))
-                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.0 * sc, cy + 4.0 * sc))
-                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.0 * sc, cy + 4.0 * sc))
-                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.0 * sc, cy - 4.0 * sc))
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.0 * sc, yy(4.0)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.0 * sc, yy(-4.0)))
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.0 * sc, yy(-4.0)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.0 * sc, yy(4.0)))
                 p.setLineWidth_(1.9 * sc)
                 p.setLineCapStyle_(AppKit.NSLineCapStyleRound)
                 p.stroke()
@@ -1016,6 +1021,27 @@ def make_icon_button(icon: str, target, action, frame, *, style: str = "glass"):
     return btn
 
 
+class CallTextField(AppKit.NSTextField):
+    """Single-line task field that also grabs key focus on the first click while the HUD is inactive."""
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+    def mouseDown_(self, event):
+        try:
+            _activate_app()
+            w = self.window()
+            if w is not None:
+                w.makeKeyAndOrderFront_(None)
+                w.makeFirstResponder_(self)
+        except Exception:
+            pass
+        try:
+            objc.super(CallTextField, self).mouseDown_(event)
+        except Exception:
+            pass
+
+
 class CallTypingView(AppKit.NSView):
     """Bottom-center task input capsule with collapse-to-keyboard-button (cncontrol TypingHudView)."""
 
@@ -1026,7 +1052,7 @@ class CallTypingView(AppKit.NSView):
         self._on_submit = None
         self._on_toggle = None
         self._collapsed = False
-        self._field = AppKit.NSTextField.alloc().initWithFrame_(AppKit.NSMakeRect(44, 17, 466, 30))
+        self._field = CallTextField.alloc().initWithFrame_(AppKit.NSMakeRect(44, 14, 468, 28))
         self._field.setFont_(AppKit.NSFont.systemFontOfSize_weight_(14.5, 0.18))
         self._field.setPlaceholderString_("输入任务，回车发送…")
         try:
@@ -1038,17 +1064,26 @@ class CallTypingView(AppKit.NSView):
         self._field.setTextColor_(rgba(0.97, 0.98, 1.0, 0.96))
         self._field.setEditable_(True)
         self._field.setSelectable_(True)
+        self._field.setUsesSingleLineMode_(True)
+        try:
+            cell = self._field.cell()
+            cell.setWraps_(False)
+            cell.setUsesSingleLineMode_(True)
+            cell.setScrollable_(True)
+            cell.setLineBreakMode_(AppKit.NSLineBreakByTruncatingTail)
+        except Exception:
+            pass
         self._field.setTarget_(self)
         self._field.setAction_("submit:")
         self._field.setDelegate_(self)
         self.addSubview_(self._field)
-        self._collapse = make_icon_button("chevron_down", self, "collapseAction:", AppKit.NSMakeRect(11, 21, 22, 22),
+        self._collapse = make_icon_button("chevron_down", self, "collapseAction:", AppKit.NSMakeRect(12, 18, 20, 20),
                                           style="glass")
         self.addSubview_(self._collapse)
-        self._send = make_icon_button("arrow_up", self, "submit:", AppKit.NSMakeRect(524, 18, 28, 28),
+        self._send = make_icon_button("arrow_up", self, "submit:", AppKit.NSMakeRect(526, 15, 26, 26),
                                       style="primary")
         self.addSubview_(self._send)
-        self._keyboard = make_icon_button("keyboard", self, "expandAction:", AppKit.NSMakeRect(8, 9, 46, 46),
+        self._keyboard = make_icon_button("keyboard", self, "expandAction:", AppKit.NSMakeRect(10, 7, 42, 42),
                                           style="glass")
         self._keyboard.setHidden_(True)
         self.addSubview_(self._keyboard)
@@ -1139,7 +1174,7 @@ class CallTypingView(AppKit.NSView):
         if w <= 2 or h <= 2:
             return
         card = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            AppKit.NSMakeRect(7, 7, w - 14, h - 14), (h - 14) / 2.0, (h - 14) / 2.0)
+            AppKit.NSMakeRect(7, 6, w - 14, h - 12), (h - 12) / 2.0, (h - 12) / 2.0)
         try:
             AppKit.NSGraphicsContext.saveGraphicsState()
             sh = AppKit.NSShadow.alloc().init()
@@ -1273,8 +1308,8 @@ class CallHud(AppKit.NSObject):
             self._bubble_view = SpeechBubbleView.alloc().initWithFrame_(AppKit.NSMakeRect(20, 0, 520, 80))
             self._bubble_panel.setContentView_(self._bubble_view)
         if self._typing_panel is None:
-            self._typing_panel = self._panel(560, 64, interactive=True, key=True)
-            self._typing_view = CallTypingView.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 560, 64))
+            self._typing_panel = self._panel(560, 56, interactive=True, key=True)
+            self._typing_view = CallTypingView.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 560, 56))
             self._typing_view.setOnSubmit_(self._typing_submit)
             self._typing_view.setOnToggle_(self._typing_toggle)
             self._typing_panel.setContentView_(self._typing_view)
@@ -1318,9 +1353,9 @@ class CallHud(AppKit.NSObject):
             vf = scr.visibleFrame()
             tw = 62.0 if self._typing_collapsed else 560.0
             if self._typing_view is not None:
-                self._typing_view.setFrame_(AppKit.NSMakeRect(0.0, 0.0, tw, 64.0))
+                self._typing_view.setFrame_(AppKit.NSMakeRect(0.0, 0.0, tw, 56.0))
             self._typing_panel.setFrame_display_(
-                AppKit.NSMakeRect(mid_x - tw / 2.0, float(vf.origin.y) + 16.0, tw, 64.0), True)
+                AppKit.NSMakeRect(mid_x - tw / 2.0, float(vf.origin.y) + 16.0, tw, 56.0), True)
 
     @objc.python_method
     def _status_text_for_display(self) -> str:
@@ -1443,7 +1478,7 @@ class CallHud(AppKit.NSObject):
         self._orb_view.setHoverText_("点击关闭")
         self._pill_view.setKind_("idle")
         self._pill_view.setActive_(False)
-        self._bubble_view.setText_("请输入任务，回车开始，例如：打开备忘录")
+        self._bubble_view.setText_("")
         self._typing_collapsed = False
         self._typing_view.setCollapsed_(False)
         self._typing_view.setText_(initial_text or "")
@@ -1476,26 +1511,27 @@ class CallHud(AppKit.NSObject):
         self._task = str(task or "")
         self._kind = str(kind or "speaking")
         self._started = time.time()
-        if bubble is None and (first_show or prev_mode in ("waiting", "idle")):
-            bubble = f"任务：{self._task}" if self._task else "MCUAAgent 正在执行…"
         if bubble is not None:
             self._bubble_view.setText_(bubble)
+        elif first_show or prev_mode in ("waiting", "idle"):
+            self._bubble_view.setText_("")
         self._orb_view.setKind_(self._kind)
         self._orb_view.setActive_(True)
         self._orb_view.setHoverText_("点击停止")
         self._pill_view.setKind_(self._kind)
         self._pill_view.setActive_(True)
-        if self._typing_panel is not None and self._typing_view is not None:
-            self._typing_collapsed = True
-            self._typing_view.setCollapsed_(True)
+        # Keep the input capsule in whatever expanded/collapsed state the user left it; only resign its
+        # key-window/focus so keyboard input (cmd+v, typing, Return) goes back to the controlled app.
+        if self._typing_panel is not None:
             try:
                 self._typing_panel.orderOut_(None)
             except Exception:
                 pass
         self._layout()
-        self._bubble_panel.orderFrontRegardless()
         self._pill_panel.orderFrontRegardless()
         self._orb_panel.orderFrontRegardless()
+        if self._bubble_view is not None and self._bubble_view.text():
+            self._bubble_panel.orderFrontRegardless()
         if self._typing_panel is not None:
             self._typing_panel.orderFrontRegardless()
         try:
