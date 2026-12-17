@@ -439,6 +439,7 @@ class Plan:
     version: int = 0
     cursor: int = 0
     source: str = "llm_plan"
+    direct_answer: str = ""  # non-empty -> task is pure Q&A/chat, no GUI actions needed
 
     def current(self) -> Optional[PlanStep]:
         if not self.steps:
@@ -486,6 +487,7 @@ class Plan:
             "version": self.version,
             "cursor": self.cursor,
             "source": self.source,
+            "direct_answer": self.direct_answer,
         }
 
     @classmethod
@@ -498,6 +500,7 @@ class Plan:
             version=int(d.get("version", 0)),
             cursor=int(d.get("cursor", 0)),
             source=str(d.get("source", "llm_plan")),
+            direct_answer=str(d.get("direct_answer") or ""),
         )
 
 

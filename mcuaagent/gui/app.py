@@ -252,9 +252,12 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             color = AppKit.NSColor.systemOrangeColor()
             icon = "hourglass"
         elif state == "SUCCESS":
-            text = f"● 成功 · 步数 {result.get('steps_used', '?')} · {int(result.get('elapsed_ms', 0)) / 1000.0:.1f}s"
-            if result.get("done_source"):
-                text += f"（{result.get('done_source')}）"
+            if result.get("done_source") == "direct_answer":
+                text = f"已回答 · {int(result.get('elapsed_ms', 0)) / 1000.0:.1f}s"
+            else:
+                text = f"● 成功 · 步数 {result.get('steps_used', '?')} · {int(result.get('elapsed_ms', 0)) / 1000.0:.1f}s"
+                if result.get("done_source"):
+                    text += f"（{result.get('done_source')}）"
             color = AppKit.NSColor.systemGreenColor()
             icon = "checkmark.circle"
         elif state == "DRY_DONE":

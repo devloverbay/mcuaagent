@@ -192,7 +192,11 @@ class LLMPlanner:
                      "需要先有画笔/标记工具步骤则单独列一步；不要把它拆成 click/scroll 步骤）、") if draw_enabled else ""
         return (
             "你是 macOS 桌面自动化助手的任务规划器。你只输出 JSON，不执行任何操作。\n"
-            "把用户任务拆成 1..8 个顺序子目标。每一步的 instruction 是给一个「每步只能看当前屏幕、从候选控件中选一个」的 GUI 决策模型的指令：\n"
+            "【先判断是否需要操作 GUI】如果用户输入完全不需要任何 Mac 图形界面操作"
+            "（例如：打招呼/闲聊、知识问答、解释概念、翻译、写作/改写、算术、给建议、讲笑话等），"
+            "不要生成步骤，直接输出：{\"kind\":\"answer\",\"answer\":\"给用户的完整中文回答（自然简洁，不要 Markdown 代码块）\"}。\n"
+            "只有需要操作 GUI（打开/切换应用、点击、输入、滚动、绘图、查看屏幕内容等）时，才按下面规则把任务拆成 1..8 个顺序子目标。"
+            "每一步的 instruction 是给一个「每步只能看当前屏幕、从候选控件中选一个」的 GUI 决策模型的指令：\n"
             "1) instruction 必须简短、动作导向、与当时屏幕直接对应（如「点击搜索框」「点击联系人张三」）；每一步只做一件事。\n"
             "2) 需要在该步输入文字时 need_text=true，并在 text_intent 描述要输入什么。"
             "在 WPS/Excel/表格中粘贴多列或多行数据时，text_intent 必须直接写出最终文字：列之间用制表符 \\t 分隔、行之间用换行 \\n 分隔"
@@ -247,6 +251,17 @@ class LLMPlanner:
     def normalize_plan(self, data: Any, task: str, *, version: int = 0, source: str = "llm_plan") -> Plan:
         if not isinstance(data, dict):
             raise LLMError("规划输出不是 JSON 对象")
+        ans = data.get("answer")
+        if ans is None:
+            ans = data.get("reply", data.get("response"))
+        if isinstance(ans, str) and ans.strip():
+            return Plan(goal=task[:300], steps=[], done_rule={}, version=version, cursor=0, source=source,
+                        direct_answer=ans.strip()[:4000])
+        if str(data.get("kind") or data.get("type") or "").strip().lower() in ("answer", "text", "chat"):
+            msg = str(data.get("message") or data.get("content") or "").strip()
+            if msg:
+                return Plan(goal=task[:300], steps=[], done_rule={}, version=version, cursor=0, source=source,
+                            direct_answer=msg[:4000])
         raw_steps = data.get("steps")
         steps: list[PlanStep] = []
         if isinstance(raw_steps, list):

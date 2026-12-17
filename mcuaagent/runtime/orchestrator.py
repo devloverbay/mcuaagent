@@ -500,6 +500,11 @@ class Orchestrator:
             self.trace.event("plan_fallback", error=err[:300])
             emit("note", text=f"  [warn] LLM 规划失败，已回退为启发式单步计划：{err[:200]}")
         emit("plan", plan=plan, ms=plan_ms)
+        direct_answer = str(getattr(plan, "direct_answer", "") or "").strip()
+        if direct_answer:
+            emit("note", text=f"  [answer] 无需执行 GUI 动作，直接回答：{direct_answer[:160]}")
+            return self._finish(result, "SUCCESS", detail="直接回答（未执行动作）", reason=direct_answer,
+                                steps_used=0, done_source="direct_answer")
         ctx = TaskContext(task=task, plan=plan)
         pending: Optional[dict] = None  # carried next-step observation/candidates/choice from merged post-action Decide
 

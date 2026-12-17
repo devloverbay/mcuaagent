@@ -375,6 +375,34 @@ def test_hint_runner_draw_action_generates_strokes_and_verifies_canvas_pixels(tm
     assert "roi=[100.0, 200.0, 800.0, 700.0]" in notes
 
 
+def test_no_action_input_answers_directly_without_gui_actions(tmp_path):
+    img = make_image(color=(255, 255, 255), size=(500, 500))
+    plan = Plan(goal="你好", steps=[], done_rule={}, direct_answer="你好！我是 MCUAAgent，有什么可以帮你？")
+    predictor = _FakePredictor([])
+    execution = _FakeExecution([])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=_FakePlanner(plan=plan), executor=executor, safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=lambda cfg, phase: _screen_obs(img, phase=phase))
+    result = runner.run("你好")
+    assert result.status == "SUCCESS" and result.done_source == "direct_answer"
+    assert "你好！我是 MCUAAgent" in result.reason
+    assert predictor.calls == [] and execution.calls == [] and not getattr(executor, "clicks", [])
+    assert runner.timings["hints"] == 0 and runner.timings["predictor_calls"] == 0
+
+
+def test_planner_normalize_plan_accepts_direct_answer_response():
+    from mcuaagent.decision.planner_llm import LLMPlanner
+    planner = LLMPlanner(make_cfg())
+    plan = planner.normalize_plan({"kind": "answer", "answer": "1+1=2"}, "1+1等于几？")
+    assert plan.direct_answer == "1+1=2" and plan.steps == []
+    plan2 = planner.normalize_plan({"answer": "直接回答"}, "随便聊聊")
+    assert plan2.direct_answer == "直接回答" and plan2.steps == []
+    assert "kind\":\"answer" in planner._system_plan() or "answer" in planner._system_plan()
+
+
 def test_async_clients_predictor_and_execution_are_separate_requests_with_image_only():
     seen = []
 

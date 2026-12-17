@@ -818,6 +818,12 @@ class HintPipelineRunner:
             self.timings["plan_ms"] += int((time.perf_counter() - t_plan) * 1000)
             self.trace.save_json("plan_v0.json", plan.to_dict())
             self._emit("plan", plan=plan, ms=self.timings["plan_ms"])
+            direct_answer = str(getattr(plan, "direct_answer", "") or "").strip()
+            if direct_answer:
+                # Pure chat/Q&A input: answer directly in text, no GUI observation/action needed beyond planning.
+                self._finish(result, "SUCCESS", detail="直接回答（未执行动作）", reason=direct_answer,
+                             hints_used=0, done_source="direct_answer")
+                return result
             self._note(f"  [hint] 架构：Planner(开始/replan) + Predictor(只出 hint，支持超前预取) + 本地异步 Executor 循环 + 执行 API(hint+一张图，纯坐标)；"
                        f"轻量观测=纯截图+窗口元数据（无 AX 树/OCR/候选）"
                        + ("；超前预取=下一 hint 的 Predictor 询问与当前执行/等待并行" if self.spec_prefetch else ""))

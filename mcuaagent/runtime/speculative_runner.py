@@ -420,6 +420,11 @@ class SpeculativeRunner:
             self.timings["plan_ms"] = int((time.perf_counter() - t_plan) * 1000)
             self.trace.save_json("plan_v0.json", plan.to_dict())
             self._emit("plan", plan=plan, ms=self.timings["plan_ms"])
+            direct_answer = str(getattr(plan, "direct_answer", "") or "").strip()
+            if direct_answer:
+                self._note(f"  [answer] 无需执行 GUI 动作，直接回答：{direct_answer[:160]}")
+                return self._finish(result, "SUCCESS", detail="直接回答（未执行动作）", reason=direct_answer,
+                                    steps_used=0, done_source="direct_answer")
 
             steps_used = 0
             cursor = 0

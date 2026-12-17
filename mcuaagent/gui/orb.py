@@ -1041,7 +1041,7 @@ class CallTypingView(AppKit.NSView):
         self._collapsed = False
         # NSTextField draws text ~4.5pt above the frame center inside a borderless cell; offset down so the
         # placeholder/typed text sits optically centered in the capsule (capsule center y=28).
-        self._field = CallTextField.alloc().initWithFrame_(AppKit.NSMakeRect(44, 9.5, 468, 28))
+        self._field = CallTextField.alloc().initWithFrame_(AppKit.NSMakeRect(52, 9.5, 452, 28))
         self._field.setFont_(AppKit.NSFont.systemFontOfSize_weight_(14.5, 0.18))
         self._field.setPlaceholderString_("输入任务，回车发送…")
         try:
@@ -1066,10 +1066,10 @@ class CallTypingView(AppKit.NSView):
         self._field.setAction_("submit:")
         self._field.setDelegate_(self)
         self.addSubview_(self._field)
-        self._collapse = make_icon_button("chevron_down", self, "collapseAction:", AppKit.NSMakeRect(12, 18, 20, 20),
+        self._collapse = make_icon_button("chevron_down", self, "collapseAction:", AppKit.NSMakeRect(22, 17, 22, 22),
                                           style="glass")
         self.addSubview_(self._collapse)
-        self._send = make_icon_button("arrow_up", self, "submit:", AppKit.NSMakeRect(526, 15, 26, 26),
+        self._send = make_icon_button("arrow_up", self, "submit:", AppKit.NSMakeRect(514, 15, 26, 26),
                                       style="primary")
         self.addSubview_(self._send)
         self._keyboard = make_icon_button("keyboard", self, "expandAction:", AppKit.NSMakeRect(10, 7, 42, 42),
@@ -1163,7 +1163,7 @@ class CallTypingView(AppKit.NSView):
         if w <= 2 or h <= 2:
             return
         card = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            AppKit.NSMakeRect(7, 6, w - 14, h - 12), (h - 12) / 2.0, (h - 12) / 2.0)
+            AppKit.NSMakeRect(8, 6, w - 16, h - 12), (h - 12) / 2.0, (h - 12) / 2.0)
         try:
             AppKit.NSGraphicsContext.saveGraphicsState()
             sh = AppKit.NSShadow.alloc().init()
