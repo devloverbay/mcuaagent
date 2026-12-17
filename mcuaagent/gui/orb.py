@@ -525,7 +525,7 @@ class OrbHUDView(_AnimatedView):
 
 
 class StatusPillView(_AnimatedView):
-    """Frosted capsule status pill with glowing animated dot and truncating text."""
+    """Transparent overlay for the frosted-glass status capsule: glowing animated dot, text and sheen."""
 
     def initWithFrame_(self, frame):
         self = objc.super(StatusPillView, self).initWithFrame_(frame)
@@ -557,6 +557,16 @@ class StatusPillView(_AnimatedView):
         self._active = bool(active)
         self.setNeedsDisplay_(True)
 
+    @objc.python_method
+    def preferredWidthForText_(self, text: str) -> float:
+        font = AppKit.NSFont.systemFontOfSize_weight_(13.0, AppKit.NSFontWeightSemibold)
+        attrs = {AppKit.NSFontAttributeName: font}
+        try:
+            tw = float(AppKit.NSString.stringWithString_(str(text or "")).sizeWithAttributes_(attrs).width)
+        except Exception:
+            tw = max(80.0, len(str(text or "")) * 8.0)
+        return float(max(128.0, min(520.0, math.ceil(tw) + 28.0 + 16.0)))
+
     def drawRect_(self, dirtyRect):
         b = self.bounds()
         w, h = b.size.width, b.size.height
@@ -566,25 +576,23 @@ class StatusPillView(_AnimatedView):
         kind = self._kind or "idle"
         rgb = accent_rgb(kind)
         accent = rgba(*rgb, 1.0)
+        # frosted glass sheen + rim (actual blur/tint comes from the NSVisualEffectView behind)
         capsule = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            AppKit.NSMakeRect(0.5, 0.5, w - 1.0, h - 1.0), h / 2.0, h / 2.0)
+            AppKit.NSMakeRect(0.5, 0.5, w - 1.0, h - 1.0), (h - 1.0) / 2.0, (h - 1.0) / 2.0)
         try:
-            AppKit.NSGraphicsContext.saveGraphicsState()
-            sh = AppKit.NSShadow.alloc().init()
-            sh.setShadowOffset_(AppKit.NSMakeSize(0.0, -4.0))
-            sh.setShadowBlurRadius_(10.0)
-            sh.setShadowColor_(rgba(0, 0, 0, 0.24))
-            sh.set()
-            cap_grad = AppKit.NSGradient.alloc().initWithColors_([
-                rgba(0.22, 0.26, 0.38, 0.82), rgba(0.10, 0.12, 0.19, 0.84)])
-            cap_grad.drawInBezierPath_angle_(capsule, 90.0)
-            AppKit.NSGraphicsContext.restoreGraphicsState()
-            capsule.setLineWidth_(0.8)
-            rgba(1, 1, 1, 0.16).setStroke()
+            sheen = AppKit.NSGradient.alloc().initWithColors_([
+                rgba(1, 1, 1, 0.16), rgba(1, 1, 1, 0.05), rgba(1, 1, 1, 0.015)])
+            sheen.drawInBezierPath_angle_(capsule, 90.0)
+            capsule.setLineWidth_(0.9)
+            rgba(1, 1, 1, 0.26).setStroke()
             capsule.stroke()
+            # faint top specular highlight line
+            hl = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                AppKit.NSMakeRect(h / 2.0, h - 3.2, max(4.0, w - h), 1.4), 0.7, 0.7)
+            rgba(1, 1, 1, 0.26).setFill()
+            hl.fill()
         except Exception:
-            rgba(0.14, 0.17, 0.26, 0.85).setFill()
-            capsule.fill()
+            pass
 
         # animated dot
         dot_x = 16.0
@@ -596,11 +604,10 @@ class StatusPillView(_AnimatedView):
         dot_scale = 1.0 + (0.16 * math.sin(t * 9.0) if kind == "speaking" else 0.0)
         dot_r = 3.5 * max(0.4, dot_scale)
         try:
-            # glow
             glow = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
-                AppKit.NSMakeRect(dot_x - dot_r - 3.0, dot_y - dot_r - 3.0,
-                                  (dot_r + 3.0) * 2.0, (dot_r + 3.0) * 2.0))
-            accent.colorWithAlphaComponent_(0.22 * max(0.0, dot_a)).setFill()
+                AppKit.NSMakeRect(dot_x - dot_r - 4.0, dot_y - dot_r - 4.0,
+                                  (dot_r + 4.0) * 2.0, (dot_r + 4.0) * 2.0))
+            accent.colorWithAlphaComponent_(0.28 * max(0.0, dot_a)).setFill()
             glow.fill()
         except Exception:
             pass
@@ -619,7 +626,7 @@ class StatusPillView(_AnimatedView):
             ps.setLineBreakMode_(AppKit.NSLineBreakByTruncatingTail)
             attrs = {
                 AppKit.NSFontAttributeName: font,
-                AppKit.NSForegroundColorAttributeName: rgba(0.96, 0.97, 1.0, 0.94),
+                AppKit.NSForegroundColorAttributeName: rgba(0.98, 0.99, 1.0, 0.97),
                 AppKit.NSParagraphStyleAttributeName: ps,
             }
             ns = AppKit.NSString.stringWithString_(text)
@@ -629,26 +636,6 @@ class StatusPillView(_AnimatedView):
             ns.drawInRect_withAttributes_(rect, attrs)
         except Exception:
             pass
-
-
-def make_hud_button(title: str, target, action, frame, *, style: str = "primary", font_size: float = 12.5):
-    btn = HudButton.alloc().initWithFrame_(frame)
-    btn.setTitle_(title or "")
-    btn.setTarget_(target)
-    btn.setAction_(action)
-    btn.setButtonType_(AppKit.NSButtonTypeMomentaryChange)
-    btn.setBordered_(False)
-    btn.setFocusRingType_(AppKit.NSFocusRingTypeNone)
-    btn._style = style
-    btn._font_size = float(font_size)
-    btn._hovered = False
-    btn._tracking = None
-    try:
-        btn.setWantsLayer_(True)
-        btn.layer().setMasksToBounds_(False)
-    except Exception:
-        pass
-    return btn
 
 
 class HudButton(AppKit.NSButton):
@@ -1052,7 +1039,9 @@ class CallTypingView(AppKit.NSView):
         self._on_submit = None
         self._on_toggle = None
         self._collapsed = False
-        self._field = CallTextField.alloc().initWithFrame_(AppKit.NSMakeRect(44, 14, 468, 28))
+        # NSTextField draws text ~4.5pt above the frame center inside a borderless cell; offset down so the
+        # placeholder/typed text sits optically centered in the capsule (capsule center y=28).
+        self._field = CallTextField.alloc().initWithFrame_(AppKit.NSMakeRect(44, 9.5, 468, 28))
         self._field.setFont_(AppKit.NSFont.systemFontOfSize_weight_(14.5, 0.18))
         self._field.setPlaceholderString_("输入任务，回车发送…")
         try:
@@ -1222,6 +1211,8 @@ class CallHud(AppKit.NSObject):
         self._status_text = ""
         self._orb_panel = None
         self._pill_panel = None
+        self._pill_glass = None
+        self._pill_width = 200.0
         self._bubble_panel = None
         self._typing_panel = None
         self._orb_view = None
@@ -1297,12 +1288,30 @@ class CallHud(AppKit.NSObject):
             self._orb_view.setOnClick_(self._orb_clicked_dispatch)
             self._orb_panel.setContentView_(self._orb_view)
         if self._pill_panel is None:
-            self._pill_panel = self._panel(560, 38, interactive=False)
-            self._pill_view = StatusPillView.alloc().initWithFrame_(AppKit.NSMakeRect(20, 3, 520, 32))
+            self._pill_panel = self._panel(220, 34, interactive=False)
+            glass = AppKit.NSVisualEffectView.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 220, 34))
+            glass.setMaterial_(AppKit.NSVisualEffectMaterialHUDWindow)
+            glass.setBlendingMode_(AppKit.NSVisualEffectBlendingModeBehindWindow)
+            glass.setState_(AppKit.NSVisualEffectStateActive)
+            try:
+                glass.setAppearance_(AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua))
+            except Exception:
+                pass
+            try:
+                glass.setWantsLayer_(True)
+                glass.layer().setCornerRadius_(17.0)
+                glass.layer().setMasksToBounds_(True)
+                glass.layer().setBorderWidth_(0.8)
+                glass.layer().setBorderColor_(rgba(1, 1, 1, 0.22).CGColor())
+            except Exception:
+                pass
+            self._pill_view = StatusPillView.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 220, 34))
             self._pill_view.setStringValue_("MCUAAgent 等待指令…")
             self._pill_view.setKind_("idle")
             self._pill_view.setActive_(False)
-            self._pill_panel.setContentView_(self._pill_view)
+            glass.addSubview_(self._pill_view)
+            self._pill_panel.setContentView_(glass)
+            self._pill_glass = glass
         if self._bubble_panel is None:
             self._bubble_panel = self._panel(560, 80, interactive=False)
             self._bubble_view = SpeechBubbleView.alloc().initWithFrame_(AppKit.NSMakeRect(20, 0, 520, 80))
@@ -1331,11 +1340,22 @@ class CallHud(AppKit.NSObject):
         orb_w, orb_h = 140.0, 100.0
         if self._orb_panel is not None:
             self._orb_panel.setFrame_display_(AppKit.NSMakeRect(mid_x - orb_w / 2.0, top - 44.0 - orb_h, orb_w, orb_h), True)
-        pill_w, pill_h = 560.0, 38.0
+        pill_text = self._status_text_for_display()
+        pill_w = float(self._pill_view.preferredWidthForText_(pill_text)) if self._pill_view is not None else 220.0
+        pill_h = 34.0
+        self._pill_width = pill_w
         pill_top = top - 146.0
         if self._pill_panel is not None:
-            self._pill_panel.setFrame_display_(
-                AppKit.NSMakeRect(mid_x - pill_w / 2.0, pill_top - pill_h, pill_w, pill_h), True)
+            pill_rect = AppKit.NSMakeRect(mid_x - pill_w / 2.0, pill_top - pill_h, pill_w, pill_h)
+            self._pill_panel.setFrame_display_(pill_rect, True)
+            if self._pill_glass is not None:
+                self._pill_glass.setFrame_(AppKit.NSMakeRect(0, 0, pill_w, pill_h))
+                try:
+                    self._pill_glass.layer().setCornerRadius_(pill_h / 2.0)
+                except Exception:
+                    pass
+            if self._pill_view is not None:
+                self._pill_view.setFrame_(AppKit.NSMakeRect(0, 0, pill_w, pill_h))
         # speech bubble directly below status pill
         if self._bubble_view is not None and self._bubble_panel is not None:
             text = self._bubble_view.text()
@@ -1374,9 +1394,20 @@ class CallHud(AppKit.NSObject):
     @objc.python_method
     def _refresh_text(self):
         if self._pill_view is not None:
+            kind_now = self._kind if self._mode != "waiting" else "idle"
             self._pill_view.setStringValue_(self._status_text_for_display())
-            self._pill_view.setKind_(self._kind if self._mode != "waiting" else "idle")
+            self._pill_view.setKind_(kind_now)
             self._pill_view.setActive_(self._mode == "running")
+            if self._pill_glass is not None:
+                rgb = accent_rgb(kind_now)
+                try:
+                    self._pill_glass.layer().setBackgroundColor_(rgba(rgb[0], rgb[1], rgb[2], 0.18).CGColor())
+                except Exception:
+                    pass
+            if self.visible:
+                need_w = float(self._pill_view.preferredWidthForText_(self._status_text_for_display()))
+                if abs(need_w - float(self._pill_width or 0.0)) > 0.5:
+                    self._layout()
 
     @objc.python_method
     def _ensure_timer(self):
