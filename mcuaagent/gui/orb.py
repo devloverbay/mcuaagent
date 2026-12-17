@@ -953,7 +953,7 @@ class HudIconButton(AppKit.NSButton):
                 p.moveToPoint_(AppKit.NSMakePoint(cx, yy(-5.4)))
                 p.lineToPoint_(AppKit.NSMakePoint(cx, yy(5.2)))
                 p.moveToPoint_(AppKit.NSMakePoint(cx - 4.2 * sc, yy(1.2)))
-                p.lineToPoint_(AppKit.NSMakePoint(cx, yy(-5.4)))
+                p.lineToPoint_(AppKit.NSMakePoint(cx, yy(5.4)))
                 p.lineToPoint_(AppKit.NSMakePoint(cx + 4.2 * sc, yy(1.2)))
                 p.setLineWidth_(2.0 * sc)
                 p.setLineCapStyle_(AppKit.NSLineCapStyleRound)
