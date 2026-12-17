@@ -687,7 +687,11 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         except Exception:
             dry = False
         started = self.controller.run_task(task, dry_run=dry)
-        if not started and self.call_hud is not None:
+        if started:
+            if self.call_hud is not None:
+                # collapse/hide the key input capsule immediately so the agent gets keyboard focus back
+                self.call_hud.show_running(task=task, kind="speaking")
+        elif self.call_hud is not None:
             self.call_hud.set_bubble("无法开始任务，请检查输入或配置")
 
     def _call_orb_clicked(self):

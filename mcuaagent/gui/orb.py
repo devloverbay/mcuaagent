@@ -51,6 +51,23 @@ def accent_rgb(kind: str) -> tuple[float, float, float]:
     }.get(kind, BLUE)
 
 
+def _activate_app():
+    try:
+        AppKit.NSApp.unhide_(None)
+    except Exception:
+        pass
+    try:
+        AppKit.NSApp.activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
+    try:
+        opts = getattr(AppKit, "NSApplicationActivateAllWindows", 1) | getattr(AppKit, "NSApplicationActivateIgnoringOtherApps", 2)
+        cur = AppKit.NSRunningApplication.currentApplication()
+        cur.activateWithOptions_(int(opts))
+    except Exception:
+        pass
+
+
 def _palette_color(colors: list[tuple[float, float, float]], f: float) -> tuple[float, float, float]:
     f = max(0.0, min(1.0, float(f)))
     if len(colors) == 1:
@@ -260,6 +277,57 @@ class OrbHUDView(_AnimatedView):
         except Exception:
             pass
 
+    @objc.python_method
+    def _draw_logo(self, cx, cy, scale, rgb):
+        """Clean vision-eye emblem: white almond eye + gradient iris + pupil highlight."""
+        w = 14.5 * scale
+        h = 8.2 * scale
+        eye = AppKit.NSBezierPath.bezierPath()
+        eye.moveToPoint_(AppKit.NSMakePoint(cx - w, cy))
+        eye.curveToPoint_controlPoint1_controlPoint2_(
+            AppKit.NSMakePoint(cx + w, cy),
+            AppKit.NSMakePoint(cx - w * 0.38, cy + h * 1.28),
+            AppKit.NSMakePoint(cx + w * 0.38, cy + h * 1.28))
+        eye.curveToPoint_controlPoint1_controlPoint2_(
+            AppKit.NSMakePoint(cx - w, cy),
+            AppKit.NSMakePoint(cx + w * 0.38, cy - h * 1.28),
+            AppKit.NSMakePoint(cx - w * 0.38, cy - h * 1.28))
+        eye.closePath()
+        try:
+            AppKit.NSGraphicsContext.saveGraphicsState()
+            sh = AppKit.NSShadow.alloc().init()
+            sh.setShadowOffset_(AppKit.NSMakeSize(0.0, -1.0 * scale))
+            sh.setShadowBlurRadius_(3.0 * scale)
+            sh.setShadowColor_(rgba(*rgb, 0.35))
+            sh.set()
+            eye.fill()
+            AppKit.NSGraphicsContext.restoreGraphicsState()
+            rgba(0.95, 0.98, 1.0, 0.97).setFill()
+            eye.fill()
+        except Exception:
+            rgba(0.95, 0.98, 1.0, 0.97).setFill()
+            eye.fill()
+        # iris (gradient blue -> violet/cyan)
+        ir = 5.4 * scale
+        iris = self._oval_path(cx, cy, ir)
+        try:
+            grad = AppKit.NSGradient.alloc().initWithColors_([
+                rgba(*CYAN, 0.98), rgba(*BLUE, 0.98), rgba(*VIOLET, 0.98)])
+            grad.drawInBezierPath_angle_(iris, 35.0)
+            iris.setLineWidth_(0.7 * scale)
+            rgba(1, 1, 1, 0.55).setStroke()
+            iris.stroke()
+        except Exception:
+            rgba(*BLUE, 0.95).setFill()
+            iris.fill()
+        # pupil + specular highlight
+        pupil = self._oval_path(cx, cy, 2.35 * scale)
+        rgba(0.04, 0.06, 0.13, 0.96).setFill()
+        pupil.fill()
+        hl = self._oval_path(cx - 1.7 * scale, cy + 1.7 * scale, 1.25 * scale)
+        rgba(1, 1, 1, 0.95).setFill()
+        hl.fill()
+
     # ------------------------------------------------------------- paint
     def drawRect_(self, dirtyRect):
         bounds = self.bounds()
@@ -365,10 +433,7 @@ class OrbHUDView(_AnimatedView):
             rgba(1, 1, 1, 0.96).setFill()
             sq.fill()
         else:
-            font = AppKit.NSFont.systemFontOfSize_weight_(28.0 * scale, 0.45)
-            self._draw_centered_text(self._logo_text, AppKit.NSMakeRect(cx - 34 * scale, disc_cy - 21 * scale,
-                                                                       68 * scale, 42 * scale),
-                                     font, rgba(0.93, 0.97, 1.0, 0.96))
+            self._draw_logo(cx, disc_cy, scale, rgb)
 
         # ---- shimmer sweep while thinking/speaking
         if (not hovered) and kind in ("thinking", "speaking"):
@@ -806,15 +871,162 @@ class SpeechBubbleView(AppKit.NSView):
             pass
 
 
+class HudIconButton(AppKit.NSButton):
+    """Small circular icon button with vector-drawn icons (chevron-down / arrow-up / keyboard / xmark)."""
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+    def updateTrackingAreas(self):
+        try:
+            if getattr(self, "_tracking", None) is not None:
+                self.removeTrackingArea_(self._tracking)
+            opts = (AppKit.NSTrackingMouseEnteredAndExited | AppKit.NSTrackingActiveAlways
+                    | AppKit.NSTrackingInVisibleRect)
+            self._tracking = AppKit.NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+                self.bounds(), opts, self, None)
+            self.addTrackingArea_(self._tracking)
+        except Exception:
+            pass
+
+    def mouseEntered_(self, event):
+        self._hovered = True
+        try:
+            AppKit.NSCursor.pointingHandCursor().set()
+        except Exception:
+            pass
+        self.setNeedsDisplay_(True)
+
+    def mouseExited_(self, event):
+        self._hovered = False
+        try:
+            AppKit.NSCursor.arrowCursor().set()
+        except Exception:
+            pass
+        self.setNeedsDisplay_(True)
+
+    def drawRect_(self, dirtyRect):
+        b = self.bounds()
+        w, h = b.size.width, b.size.height
+        if w <= 1 or h <= 1:
+            return
+        style = getattr(self, "_style", "glass")
+        icon = getattr(self, "_icon", "arrow_up")
+        hover = 1.0 if getattr(self, "_hovered", False) else 0.0
+        pressed = False
+        try:
+            pressed = bool(self.isHighlighted())
+        except Exception:
+            pressed = False
+        enabled = bool(self.isEnabled())
+        path = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
+            AppKit.NSMakeRect(1.0, 1.0, w - 2.0, h - 2.0))
+        try:
+            if style == "primary":
+                grad = AppKit.NSGradient.alloc().initWithColors_([
+                    rgba(0.30 + 0.06 * hover, 0.52 + 0.05 * hover, 1.0, 1.0),
+                    rgba(0.54 + 0.05 * hover, 0.34, 1.0, 1.0)])
+                grad.drawInBezierPath_angle_(path, 0.0)
+            else:
+                rgba(1, 1, 1, 0.10 + 0.09 * hover if enabled else 0.05).setFill()
+                path.fill()
+            path.setLineWidth_(0.8)
+            rgba(1, 1, 1, 0.20 if style != "primary" else 0.28).setStroke()
+            path.stroke()
+            if pressed:
+                rgba(0, 0, 0, 0.12).setFill()
+                path.fill()
+        except Exception:
+            pass
+        if not enabled:
+            rgba(0.06, 0.07, 0.11, 0.45).setFill()
+            path.fill()
+        cx, cy = w / 2.0, h / 2.0
+        sc = min(w, h) / 28.0
+        col = rgba(1, 1, 1, 0.95 if enabled else 0.35)
+        col.setStroke()
+        col.setFill()
+        try:
+            if icon == "chevron_down":
+                p = AppKit.NSBezierPath.bezierPath()
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.2 * sc, cy + 1.8 * sc))
+                p.lineToPoint_(AppKit.NSMakePoint(cx, cy - 2.4 * sc))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.2 * sc, cy + 1.8 * sc))
+                p.setLineWidth_(1.9 * sc)
+                p.setLineCapStyle_(AppKit.NSLineCapStyleRound)
+                p.setLineJoinStyle_(AppKit.NSLineJoinStyleRound)
+                p.stroke()
+            elif icon == "arrow_up":
+                p = AppKit.NSBezierPath.bezierPath()
+                p.moveToPoint_(AppKit.NSMakePoint(cx, cy - 5.4 * sc))
+                p.lineToPoint_(AppKit.NSMakePoint(cx, cy + 5.2 * sc))
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.2 * sc, cy + 1.2 * sc))
+                p.lineToPoint_(AppKit.NSMakePoint(cx, cy + 5.4 * sc))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.2 * sc, cy + 1.2 * sc))
+                p.setLineWidth_(2.0 * sc)
+                p.setLineCapStyle_(AppKit.NSLineCapStyleRound)
+                p.setLineJoinStyle_(AppKit.NSLineJoinStyleRound)
+                p.stroke()
+            elif icon == "keyboard":
+                kr = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    AppKit.NSMakeRect(cx - 8.5 * sc, cy - 5.4 * sc, 17.0 * sc, 10.8 * sc), 2.6 * sc, 2.6 * sc)
+                kr.setLineWidth_(1.45 * sc)
+                kr.stroke()
+                for gx in (-5.0, -1.7, 1.7, 5.0):
+                    for gy in (1.1, -1.6):
+                        dot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
+                            AppKit.NSMakeRect(cx + gx * sc - 0.85 * sc, cy + gy * sc - 0.85 * sc, 1.7 * sc, 1.7 * sc))
+                        dot.fill()
+                sp = AppKit.NSBezierPath.bezierPath()
+                sp.moveToPoint_(AppKit.NSMakePoint(cx - 3.4 * sc, cy - 3.5 * sc))
+                sp.lineToPoint_(AppKit.NSMakePoint(cx + 3.4 * sc, cy - 3.5 * sc))
+                sp.setLineWidth_(1.45 * sc)
+                sp.setLineCapStyle_(AppKit.NSLineCapStyleRound)
+                sp.stroke()
+            elif icon == "xmark":
+                p = AppKit.NSBezierPath.bezierPath()
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.0 * sc, cy - 4.0 * sc))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.0 * sc, cy + 4.0 * sc))
+                p.moveToPoint_(AppKit.NSMakePoint(cx - 4.0 * sc, cy + 4.0 * sc))
+                p.lineToPoint_(AppKit.NSMakePoint(cx + 4.0 * sc, cy - 4.0 * sc))
+                p.setLineWidth_(1.9 * sc)
+                p.setLineCapStyle_(AppKit.NSLineCapStyleRound)
+                p.stroke()
+        except Exception:
+            pass
+
+
+def make_icon_button(icon: str, target, action, frame, *, style: str = "glass"):
+    btn = HudIconButton.alloc().initWithFrame_(frame)
+    btn.setTitle_("")
+    btn.setTarget_(target)
+    btn.setAction_(action)
+    btn.setButtonType_(AppKit.NSButtonTypeMomentaryChange)
+    btn.setBordered_(False)
+    btn.setFocusRingType_(AppKit.NSFocusRingTypeNone)
+    btn._icon = icon
+    btn._style = style
+    btn._hovered = False
+    btn._tracking = None
+    try:
+        btn.setWantsLayer_(True)
+        btn.layer().setMasksToBounds_(False)
+    except Exception:
+        pass
+    return btn
+
+
 class CallTypingView(AppKit.NSView):
-    """Bottom-center task input capsule shown while waiting for a task (cncontrol TypingHudView)."""
+    """Bottom-center task input capsule with collapse-to-keyboard-button (cncontrol TypingHudView)."""
 
     def initWithFrame_(self, frame):
         self = objc.super(CallTypingView, self).initWithFrame_(frame)
         if self is None:
             return None
         self._on_submit = None
-        self._field = AppKit.NSTextField.alloc().initWithFrame_(AppKit.NSMakeRect(50, 17, 454, 30))
+        self._on_toggle = None
+        self._collapsed = False
+        self._field = AppKit.NSTextField.alloc().initWithFrame_(AppKit.NSMakeRect(44, 17, 466, 30))
         self._field.setFont_(AppKit.NSFont.systemFontOfSize_weight_(14.5, 0.18))
         self._field.setPlaceholderString_("输入任务，回车发送…")
         try:
@@ -828,15 +1040,41 @@ class CallTypingView(AppKit.NSView):
         self._field.setSelectable_(True)
         self._field.setTarget_(self)
         self._field.setAction_("submit:")
+        self._field.setDelegate_(self)
         self.addSubview_(self._field)
-        self._send = make_hud_button("↑", self, "submit:", AppKit.NSMakeRect(516, 18, 28, 28),
-                                     style="primary", font_size=14.0)
+        self._collapse = make_icon_button("chevron_down", self, "collapseAction:", AppKit.NSMakeRect(11, 21, 22, 22),
+                                          style="glass")
+        self.addSubview_(self._collapse)
+        self._send = make_icon_button("arrow_up", self, "submit:", AppKit.NSMakeRect(524, 18, 28, 28),
+                                      style="primary")
         self.addSubview_(self._send)
+        self._keyboard = make_icon_button("keyboard", self, "expandAction:", AppKit.NSMakeRect(8, 9, 46, 46),
+                                          style="glass")
+        self._keyboard.setHidden_(True)
+        self.addSubview_(self._keyboard)
         return self
 
     @objc.python_method
     def setOnSubmit_(self, cb):
         self._on_submit = cb
+
+    @objc.python_method
+    def setOnToggle_(self, cb):
+        self._on_toggle = cb
+
+    @objc.python_method
+    def setCollapsed_(self, collapsed: bool):
+        self._collapsed = bool(collapsed)
+        hidden = self._collapsed
+        self._field.setHidden_(hidden)
+        self._collapse.setHidden_(hidden)
+        self._send.setHidden_(hidden)
+        self._keyboard.setHidden_(not self._collapsed)
+        self.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def isCollapsed(self) -> bool:
+        return bool(self._collapsed)
 
     @objc.python_method
     def setText_(self, text):
@@ -856,7 +1094,16 @@ class CallTypingView(AppKit.NSView):
         return True
 
     def mouseDown_(self, event):
-        self.focusNow()
+        if not self._collapsed:
+            self.focusNow()
+
+    def collapseAction_(self, sender):
+        if callable(self._on_toggle):
+            self._on_toggle(True)
+
+    def expandAction_(self, sender):
+        if callable(self._on_toggle):
+            self._on_toggle(False)
 
     def submit_(self, sender):
         try:
@@ -885,6 +1132,8 @@ class CallTypingView(AppKit.NSView):
         return False
 
     def drawRect_(self, dirtyRect):
+        if self._collapsed:
+            return
         b = self.bounds()
         w, h = b.size.width, b.size.height
         if w <= 2 or h <= 2:
@@ -911,10 +1160,12 @@ class CallTypingView(AppKit.NSView):
 
 
 class CallInputPanel(AppKit.NSPanel):
-    def canBecomeKey(self):
+    # AppKit checks -canBecomeKeyWindow / -canBecomeMainWindow on borderless panels (Swift exposes them as
+    # canBecomeKey / canBecomeMain; PyObjC must use the Objective-C selector names!)
+    def canBecomeKeyWindow(self):
         return True
 
-    def canBecomeMain(self):
+    def canBecomeMainWindow(self):
         return False
 
 
@@ -943,6 +1194,7 @@ class CallHud(AppKit.NSObject):
         self._bubble_view = None
         self._typing_view = None
         self._timer = None
+        self._typing_collapsed = False
         return self
 
     @objc.python_method
@@ -973,9 +1225,12 @@ class CallHud(AppKit.NSObject):
     @objc.python_method
     def _panel(self, w: float, h: float, *, interactive: bool, key: bool = False):
         cls = CallInputPanel if key else AppKit.NSPanel
+        style = AppKit.NSWindowStyleMaskBorderless
+        if not key:
+            style |= AppKit.NSWindowStyleMaskNonactivatingPanel
         panel = cls.alloc().initWithContentRect_styleMask_backing_defer_(
             AppKit.NSMakeRect(0, 0, w, h),
-            AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel,
+            style,
             AppKit.NSBackingStoreBuffered, False)
         panel.setFloatingPanel_(True)
         panel.setBecomesKeyOnlyIfNeeded_(not key)
@@ -1021,6 +1276,7 @@ class CallHud(AppKit.NSObject):
             self._typing_panel = self._panel(560, 64, interactive=True, key=True)
             self._typing_view = CallTypingView.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 560, 64))
             self._typing_view.setOnSubmit_(self._typing_submit)
+            self._typing_view.setOnToggle_(self._typing_toggle)
             self._typing_panel.setContentView_(self._typing_view)
             try:
                 self._typing_panel.setMovableByWindowBackground_(True)
@@ -1060,8 +1316,11 @@ class CallHud(AppKit.NSObject):
                 self._bubble_panel.orderOut_(None)
         if self._typing_panel is not None:
             vf = scr.visibleFrame()
+            tw = 62.0 if self._typing_collapsed else 560.0
+            if self._typing_view is not None:
+                self._typing_view.setFrame_(AppKit.NSMakeRect(0.0, 0.0, tw, 64.0))
             self._typing_panel.setFrame_display_(
-                AppKit.NSMakeRect(mid_x - 280.0, float(vf.origin.y) + 16.0, 560.0, 64.0), True)
+                AppKit.NSMakeRect(mid_x - tw / 2.0, float(vf.origin.y) + 16.0, tw, 64.0), True)
 
     @objc.python_method
     def _status_text_for_display(self) -> str:
@@ -1112,16 +1371,37 @@ class CallHud(AppKit.NSObject):
         text = str(text or "").strip()
         if not text:
             return
-        # hide input panel immediately; task starts via delegate callback
-        if self._typing_panel is not None:
-            self._typing_panel.orderOut_(None)
-        try:
-            AppKit.NSApp.deactivate()
-        except Exception:
-            pass
         if callable(self._on_send):
             try:
                 self._on_send(text)
+            except Exception:
+                pass
+
+    @objc.python_method
+    def _typing_toggle(self, collapsed):
+        try:
+            self._run_main(self._set_typing_collapsed_main, bool(collapsed))
+        except Exception:
+            pass
+
+    @objc.python_method
+    def _set_typing_collapsed_main(self, collapsed: bool):
+        if self._typing_panel is None or self._typing_view is None:
+            return
+        self._typing_collapsed = bool(collapsed)
+        self._typing_view.setCollapsed_(self._typing_collapsed)
+        try:
+            self._typing_panel.orderOut_(None)
+        except Exception:
+            pass
+        self._layout()
+        self._typing_panel.orderFrontRegardless()
+        if not self._typing_collapsed:
+            _activate_app()
+            self._typing_panel.makeKeyAndOrderFront_(None)
+            self._typing_view.focusNow()
+            try:
+                AppHelper.callLater(0.05, self._focus_typing)
             except Exception:
                 pass
 
@@ -1132,7 +1412,23 @@ class CallHud(AppKit.NSObject):
 
     @objc.python_method
     def show_waiting(self, initial_text: str = ""):
-        self._run_main(self._show_waiting_main, initial_text)
+        try:
+            AppHelper.callLater(0.05, self._show_waiting_main, initial_text)
+        except Exception:
+            self._run_main(self._show_waiting_main, initial_text)
+
+    @objc.python_method
+    def _focus_typing(self):
+        if not self.visible or self._typing_panel is None:
+            return
+        _activate_app()
+        try:
+            self._typing_panel.orderFrontRegardless()
+            self._typing_panel.makeKeyAndOrderFront_(None)
+            self._typing_view.focusNow()
+            self._typing_panel.makeFirstResponder_(self._typing_view._field)
+        except Exception:
+            pass
 
     @objc.python_method
     def _show_waiting_main(self, initial_text: str = ""):
@@ -1148,18 +1444,21 @@ class CallHud(AppKit.NSObject):
         self._pill_view.setKind_("idle")
         self._pill_view.setActive_(False)
         self._bubble_view.setText_("请输入任务，回车开始，例如：打开备忘录")
+        self._typing_collapsed = False
+        self._typing_view.setCollapsed_(False)
         self._typing_view.setText_(initial_text or "")
         self._layout()
         self._bubble_panel.orderFrontRegardless()
         self._pill_panel.orderFrontRegardless()
         self._orb_panel.orderFrontRegardless()
         self._typing_panel.orderFrontRegardless()
-        try:
-            AppKit.NSApp.activateIgnoringOtherApps_(True)
-        except Exception:
-            pass
+        _activate_app()
         self._typing_panel.makeKeyAndOrderFront_(None)
         self._typing_view.focusNow()
+        try:
+            AppHelper.callLater(0.08, self._focus_typing)
+        except Exception:
+            pass
         self._refresh_text()
         self._ensure_timer()
 
@@ -1171,28 +1470,34 @@ class CallHud(AppKit.NSObject):
     def _show_running_main(self, task="", kind="speaking", bubble=None):
         self._ensure_panels()
         first_show = not self.visible
+        prev_mode = self._mode
         self.visible = True
         self._mode = "running"
         self._task = str(task or "")
         self._kind = str(kind or "speaking")
         self._started = time.time()
-        if first_show:
-            if bubble is None:
-                bubble = f"任务：{self._task}" if self._task else "MCUAAgent 正在执行…"
-            self._bubble_view.setText_(bubble)
-        elif bubble is not None:
+        if bubble is None and (first_show or prev_mode in ("waiting", "idle")):
+            bubble = f"任务：{self._task}" if self._task else "MCUAAgent 正在执行…"
+        if bubble is not None:
             self._bubble_view.setText_(bubble)
         self._orb_view.setKind_(self._kind)
         self._orb_view.setActive_(True)
         self._orb_view.setHoverText_("点击停止")
         self._pill_view.setKind_(self._kind)
         self._pill_view.setActive_(True)
+        if self._typing_panel is not None and self._typing_view is not None:
+            self._typing_collapsed = True
+            self._typing_view.setCollapsed_(True)
+            try:
+                self._typing_panel.orderOut_(None)
+            except Exception:
+                pass
         self._layout()
         self._bubble_panel.orderFrontRegardless()
         self._pill_panel.orderFrontRegardless()
         self._orb_panel.orderFrontRegardless()
         if self._typing_panel is not None:
-            self._typing_panel.orderOut_(None)
+            self._typing_panel.orderFrontRegardless()
         try:
             AppKit.NSApp.deactivate()
         except Exception:
@@ -1243,6 +1548,8 @@ class CallHud(AppKit.NSObject):
             self._bubble_panel.orderFrontRegardless()
             self._pill_panel.orderFrontRegardless()
             self._orb_panel.orderFrontRegardless()
+            if self._typing_panel is not None:
+                self._typing_panel.orderFrontRegardless()
         self._mode = "done"
         self._status_text = str(text or "")
         self._kind = {
@@ -1256,11 +1563,11 @@ class CallHud(AppKit.NSObject):
         if self._pill_view is not None:
             self._pill_view.setKind_(self._kind)
             self._pill_view.setActive_(False)
-        if self._typing_panel is not None:
-            self._typing_panel.orderOut_(None)
         if bubble is not None and self._bubble_view is not None:
             self._bubble_view.setText_(bubble)
         self._layout()
+        if self._typing_panel is not None:
+            self._typing_panel.orderFrontRegardless()
         self._refresh_text()
 
     @objc.python_method
