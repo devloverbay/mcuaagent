@@ -1,13 +1,13 @@
-"""MCUAAgent menu bar GUI (PyObjC / AppKit).
+"""MCUAAgent menu bar GUI (PyObjC / AppKit) — cncontrol-style call HUD redesign.
 
 Run with:
     mcuaagent gui                # or: .venv/bin/python -m mcuaagent.gui
     mcuaagent-gui
 
-A status bar item (NSStatusItem) + one fixed-size window:
-- task input, 开始 / 停止 (emergency stop), Dry-run checkbox
-- quick actions: 观察当前窗口 / 权限检查 / 2B 探针 / 打开 runs / 打开配置 / 清空日志 / 刷新状态 / 打开最近 trace
-- live step log (NSTextView) and the latest marks / observation screenshot preview (NSImageView)
+A status bar item (NSStatusItem) + one modern dark HUD window:
+- animated call orb (breathing rings, orbit arcs, glass disc, shimmer, hover-stop) ported from cncontrol
+- floating orb + status pill at top-center while a task is running (excluded from screen captures)
+- task capsule input, Start/Stop capsule buttons, quick actions, live log, screenshot preview
 """
 from __future__ import annotations
 
@@ -24,13 +24,49 @@ from PyObjCTools import AppHelper
 from .. import __version__
 from ..config import PROJECT_ROOT
 from .controller import AgentController
+from .orb import (
+    FloatingHud, HudButton, OrbHUDView, StatusPillView, make_hud_button,
+    rgba, BLUE, VIOLET, CYAN, GREEN, AMBER, RED, MAGENTA,
+)
 
-W, H = 940, 760
+W, H = 1000, 800
 MAX_LOG_CHARS = 400_000
 
 
 def _rect(x, y, w, h):
     return AppKit.NSMakeRect(float(x), float(y), float(w), float(h))
+
+
+class _GlowBackdropView(AppKit.NSView):
+    """Dark HUD background with soft blue/violet ambient glows."""
+
+    def drawRect_(self, dirtyRect):
+        b = self.bounds()
+        w, h = b.size.width, b.size.height
+        if w <= 2 or h <= 2:
+            return
+        try:
+            base = AppKit.NSGradient.alloc().initWithColors_([
+                rgba(0.055, 0.068, 0.115, 0.62), rgba(0.025, 0.030, 0.058, 0.82)])
+            base.drawInRect_angle_(b, 90.0)
+        except Exception:
+            pass
+        try:
+            g1 = AppKit.NSGradient.alloc().initWithColors_([
+                rgba(*BLUE, 0.22), rgba(*VIOLET, 0.10), rgba(*VIOLET, 0.0)])
+            g1.drawFromCenter_radius_toCenter_radius_options_(
+                AppKit.NSMakePoint(w * 0.08, h * 0.94), 0.0,
+                AppKit.NSMakePoint(w * 0.08, h * 0.94), w * 0.58, 0)
+        except Exception:
+            pass
+        try:
+            g2 = AppKit.NSGradient.alloc().initWithColors_([
+                rgba(*MAGENTA, 0.12), rgba(*CYAN, 0.06), rgba(*CYAN, 0.0)])
+            g2.drawFromCenter_radius_toCenter_radius_options_(
+                AppKit.NSMakePoint(w * 0.94, h * 0.08), 0.0,
+                AppKit.NSMakePoint(w * 0.94, h * 0.08), w * 0.48, 0)
+        except Exception:
+            pass
 
 
 class MCUAAgentAppDelegate(AppKit.NSObject):
@@ -43,13 +79,17 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         self.controller: Optional[AgentController] = None
         self.window = None
         self.status_item = None
+        self.floating_hud = None
         self._status_img_cache: dict = {}
         self._log_text = ""
         self._state = "idle"
         self._hidden_by_agent = False
-        self._ctrl_display_id = 0   # CGDirectDisplayID the agent controls (obs.display)
-        self._gui_display_id = 0    # CGDirectDisplayID where the MCUAAgent window lives (gui.display)
+        self._ctrl_display_id = 0
+        self._gui_display_id = 0
         self._hide_on_same = True
+        self._run_started_at = 0.0
+        self._run_task = ""
+        self._run_kind = "speaking"
         # widgets
         self.task_field = None
         self.start_btn = None
@@ -59,6 +99,8 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         self.preview_view = None
         self.caption_label = None
         self.status_label = None
+        self.status_pill = None
+        self.orb_view = None
         self.badge_label = None
         self.trace_label = None
         self.last_trace_btn = None
@@ -79,7 +121,6 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             raise
 
     def resolve_displays(self):
-        """Resolve controlled display (obs.display) and the display for the MCUAAgent window (gui.display)."""
         try:
             from ..config import load_config
             from ..mac import windows as mac_windows
@@ -106,6 +147,8 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             config_path=self.config_path,
             runs_dir=self.runs_dir,
         )
+        self.floating_hud = FloatingHud.alloc().initWithOnStop_(self._floating_stop)
+        self.floating_hud.setScreenProvider_(self._screen_for_gui)
         self.ui_build_main_menu()
         self.ui_build_status_item()
         self.ui_build_window()
@@ -115,7 +158,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         self.controller.refresh_status()
 
     def applicationShouldTerminateAfterLastWindowClosed_(self, app):
-        return False  # closing the window only hides it; keep living in the menu bar
+        return False
 
     def applicationShouldHandleReopen_hasVisibleWindows_(self, app, has_visible):
         self.show_main_window()
@@ -149,6 +192,23 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         if tv is not None:
             tv.setString_(self._log_text)
             tv.scrollRangeToVisible_(AppKit.NSMakeRange(len(self._log_text), 0))
+        if self._state == "running":
+            kind = self._run_kind or "speaking"
+            t = text
+            if any(k in t for k in ("[执行 API]", "[action]", "[text]", "[wait]", "[draw]")):
+                new_kind = "speaking"
+            elif any(k in t for k in ("[predictor]", "[plan", "[spec]", "[obs]", "[hint", "[direct]")):
+                new_kind = "thinking"
+            else:
+                new_kind = kind
+            if new_kind != kind:
+                self._run_kind = new_kind
+                if self.orb_view is not None:
+                    self.orb_view.setKind_(new_kind)
+                if self.status_pill is not None:
+                    self.status_pill.setKind_(new_kind)
+                if self.floating_hud is not None and self.floating_hud.visible:
+                    self.floating_hud.update(kind=new_kind)
 
     def ui_apply_preview(self, caption: str, png: bytes):
         try:
@@ -186,6 +246,17 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             btn.setImage_(img)
         btn.setToolTip_(f"MCUAAgent · {tooltip}")
 
+    def _state_kind(self, state: str) -> str:
+        return {
+            "running": self._run_kind or "speaking",
+            "SUCCESS": "success",
+            "DRY_DONE": "success",
+            "FAILED": "error",
+            "ERROR": "error",
+            "PAUSED": "thinking",
+            "ABORTED": "busy",
+        }.get(state, "idle")
+
     def ui_apply_state(self, state: str, info: dict):
         state = state or "idle"
         info = info or {}
@@ -193,57 +264,80 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         color = AppKit.NSColor.labelColor()
         icon = "eye"
         if state == "running":
-            text = "● 运行中" + ("（dry-run）" if info.get("dry_run") else "") + f"… {str(info.get('task', ''))[:24]}"
+            text = "MCUAAgent 正在执行 · " + str(info.get("task", ""))[:30]
             color = AppKit.NSColor.systemOrangeColor()
             icon = "hourglass"
         elif state == "SUCCESS":
-            text = f"● 成功 · 步数 {result.get('steps_used', '?')} · {int(result.get('elapsed_ms', 0)) / 1000.0:.1f}s"
+            text = f"成功 · 步数 {result.get('steps_used', '?')} · {int(result.get('elapsed_ms', 0)) / 1000.0:.1f}s"
             if result.get("done_source"):
                 text += f"（{result.get('done_source')}）"
             color = AppKit.NSColor.systemGreenColor()
             icon = "checkmark.circle"
         elif state == "DRY_DONE":
-            text = "● dry-run 完成（未执行任何动作）"
+            text = "dry-run 完成（未执行任何动作）"
             color = AppKit.NSColor.systemGreenColor()
             icon = "checkmark.circle"
         elif state == "FAILED":
-            text = "● 失败" + (f" · 归因 {result.get('attribution')}" if result.get("attribution") else "") + f" · 步数 {result.get('steps_used', '?')}"
+            text = "失败" + (f" · 归因 {result.get('attribution')}" if result.get("attribution") else "") + f" · 步数 {result.get('steps_used', '?')}"
             color = AppKit.NSColor.systemRedColor()
             icon = "xmark.circle"
         elif state == "PAUSED":
-            text = "● 已暂停（2B 不可用 / 熔断 / 权限）"
+            text = "已暂停（2B 不可用 / 熔断 / 权限）"
             color = AppKit.NSColor.systemYellowColor()
             icon = "pause.circle"
         elif state == "ABORTED":
-            text = "● 已停止（用户）"
+            text = "已停止（用户）"
             color = AppKit.NSColor.systemGrayColor()
             icon = "stop.circle"
         elif state == "ERROR":
-            text = f"● 异常：{str(info.get('error', ''))[:34]}"
+            text = f"异常：{str(info.get('error', ''))[:34]}"
             color = AppKit.NSColor.systemRedColor()
             icon = "xmark.circle"
         else:
-            text = "● 空闲"
+            text = "空闲 · 输入任务开始"
         self._state = state
         running = state == "running"
-        if self.status_label is not None:
+        kind = self._state_kind(state)
+        if state == "running":
+            self._run_started_at = time.time()
+            self._run_task = str(info.get("task", "") or "")
+            if not self._run_kind or self._run_kind not in ("speaking", "thinking"):
+                self._run_kind = "speaking"
+            kind = self._run_kind
+            if self.floating_hud is not None:
+                if not self.floating_hud.visible:
+                    self.floating_hud.show(task=self._run_task, kind=kind, prefix="MCUAAgent 正在执行")
+                else:
+                    self.floating_hud.update(kind=kind, task=self._run_task)
+        else:
+            if self.floating_hud is not None:
+                self.floating_hud.hide()
+        if self.status_pill is not None:
+            self.status_pill.setStringValue_(text)
+            self.status_pill.setTextColor_(color)
+            self.status_pill.setKind_(kind)
+            self.status_pill.setActive_(running)
+        elif self.status_label is not None:
             self.status_label.setStringValue_(text)
             self.status_label.setTextColor_(color)
+        if self.orb_view is not None:
+            self.orb_view.setKind_(kind)
+            self.orb_view.setActive_(running)
         if self.start_btn is not None:
             self.start_btn.setEnabled_(not running)
+            self.start_btn.setNeedsDisplay_(True)
         if self.stop_btn is not None:
             self.stop_btn.setEnabled_(running)
+            self.stop_btn.setNeedsDisplay_(True)
         self.ui_set_icon(icon, text)
         if self.controller is not None and self.controller.last_trace_dir:
             self.trace_label.setStringValue_(f"trace：{self.controller.last_trace_dir}")
             self.last_trace_btn.setEnabled_(True)
         if state in ("SUCCESS", "FAILED", "PAUSED", "ABORTED", "ERROR", "DRY_DONE") and self._hidden_by_agent:
-            # The window was hidden before the run (to keep the desktop unobstructed): bring it back for review.
             self._restore_window_after_run()
 
     # ================================================================ builders
     def ui_build_main_menu(self):
-        """Minimal main menu so Cmd+C/V/A work in the task field even as an accessory app."""
         main_menu = AppKit.NSMenu.alloc().init()
         app_item = AppKit.NSMenuItem.alloc().init()
         main_menu.addItem_(app_item)
@@ -254,7 +348,8 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         main_menu.addItem_(edit_item)
         edit_menu = AppKit.NSMenu.alloc().initWithTitle_("编辑")
         edit_item.setSubmenu_(edit_menu)
-        for title, sel, key in (("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")):
+        for title, sel, key in (("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"),
+                                ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")):
             edit_menu.addItem_(AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, sel, key))
         AppKit.NSApp.setMainMenu_(main_menu)
 
@@ -290,12 +385,21 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         item.setMenu_(menu)
         self.status_item = item
 
-    def ui_label(self, parent, text, x, y, w, h, *, size=12.0, bold=False, color=None, align=None, truncate=False):
+    def ui_label(self, parent, text, x, y, w, h, *, size=12.0, bold=False, color=None, align=None, truncate=False,
+                 weight=None):
         lbl = AppKit.NSTextField.labelWithString_(text)
         lbl.setFrame_(_rect(x, y, w, h))
-        lbl.setFont_(AppKit.NSFont.boldSystemFontOfSize_(size) if bold else AppKit.NSFont.systemFontOfSize_(size))
+        if weight is not None:
+            font = AppKit.NSFont.systemFontOfSize_weight_(float(size), float(weight))
+        else:
+            font = AppKit.NSFont.boldSystemFontOfSize_(size) if bold else AppKit.NSFont.systemFontOfSize_(size)
+        lbl.setFont_(font)
         if color is not None:
             lbl.setTextColor_(color)
+        else:
+            lbl.setTextColor_(rgba(0.93, 0.95, 1.0, 0.9))
+        lbl.setDrawsBackground_(False)
+        lbl.setBezeled_(False)
         if align is not None:
             lbl.setAlignment_(align)
         if truncate:
@@ -306,81 +410,181 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         parent.addSubview_(lbl)
         return lbl
 
-    def ui_button(self, parent, title, x, y, w, h, action, *, key="", size=12.0):
-        btn = AppKit.NSButton.buttonWithTitle_target_action_(title, self, action)
-        btn.setFrame_(_rect(x, y, w, h))
-        btn.setBezelStyle_(AppKit.NSBezelStyleRounded)
-        btn.setFont_(AppKit.NSFont.systemFontOfSize_(size))
-        if key:
-            btn.setKeyEquivalent_(key)
+    def ui_card(self, parent, x, y, w, h, *, radius=16.0, fill=(1, 1, 1, 0.065), border=(1, 1, 1, 0.115)):
+        v = AppKit.NSView.alloc().initWithFrame_(_rect(x, y, w, h))
+        v.setWantsLayer_(True)
+        layer = v.layer()
+        try:
+            layer.setCornerRadius_(float(radius))
+            layer.setBackgroundColor_(rgba(*fill).CGColor())
+            layer.setBorderWidth_(1.0)
+            layer.setBorderColor_(rgba(*border).CGColor())
+            layer.setMasksToBounds_(True)
+        except Exception:
+            pass
+        parent.addSubview_(v)
+        return v
+
+    def ui_pill_button(self, parent, title, x, y, w, h, action, *, style="secondary", size=11.5):
+        btn = make_hud_button(title, self, action, _rect(x, y, w, h), style=style, font_size=size)
         parent.addSubview_(btn)
         return btn
 
     def ui_build_window(self):
-        style = AppKit.NSWindowStyleMaskTitled | AppKit.NSWindowStyleMaskClosable | AppKit.NSWindowStyleMaskMiniaturizable
+        style = (AppKit.NSWindowStyleMaskTitled | AppKit.NSWindowStyleMaskClosable
+                 | AppKit.NSWindowStyleMaskMiniaturizable | AppKit.NSWindowStyleMaskFullSizeContentView)
         win = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             _rect(0, 0, W, H), style, AppKit.NSBackingStoreBuffered, False
         )
-        win.setTitle_(f"MCUAAgent v{__version__} · VLX macOS GUI Agent")
+        win.setTitle_(f"MCUAAgent v{__version__}")
+        win.setTitleVisibility_(AppKit.NSWindowTitleHidden)
+        win.setTitlebarAppearsTransparent_(True)
+        try:
+            win.setAppearance_(AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua))
+        except Exception:
+            pass
         win.setReleasedWhenClosed_(False)
         win.setDelegate_(self)
+        win.setMovableByWindowBackground_(True)
         self.ui_place_window(win)
-        content = AppKit.NSView.alloc().initWithFrame_(_rect(0, 0, W, H))
-        win.setContentView_(content)
         self.window = win
 
-        # ---- row 1: title + run status + service / permission badges
-        self.ui_label(content, "MCUAAgent · macOS GUI Agent", 16, 725, 250, 24, size=15.5, bold=True)
-        self.status_label = self.ui_label(content, "● 空闲", 264, 727, 324, 20, size=12.5, bold=True, truncate=True)
-        self.badge_label = self.ui_label(content, "权限 … · 2B … · LLM …", 590, 728, 334, 20, size=10.0,
-                                       color=AppKit.NSColor.secondaryLabelColor(), align=AppKit.NSTextAlignmentRight, truncate=True)
+        # frosted HUD backdrop + coloured ambient glow
+        root = AppKit.NSVisualEffectView.alloc().initWithFrame_(_rect(0, 0, W, H))
+        root.setMaterial_(AppKit.NSVisualEffectMaterialHUDWindow)
+        root.setBlendingMode_(AppKit.NSVisualEffectBlendingModeBehindWindow)
+        root.setState_(AppKit.NSVisualEffectStateActive)
+        try:
+            root.setAppearance_(AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua))
+        except Exception:
+            pass
+        win.setContentView_(root)
+        backdrop = _GlowBackdropView.alloc().initWithFrame_(_rect(0, 0, W, H))
+        backdrop.setAutoresizingMask_(AppKit.NSViewWidthSizable | AppKit.NSViewHeightSizable)
+        root.addSubview_(backdrop)
 
-        # ---- row 2: task field + Start / Stop
-        field = AppKit.NSTextField.alloc().initWithFrame_(_rect(16, 688, 716, 30))
-        field.setFont_(AppKit.NSFont.systemFontOfSize_(14.0))
+        # ---- hero: call orb + title + status pill
+        hero_top = 34.0
+        self.orb_view = OrbHUDView.alloc().initWithFrame_(_rect(20, H - hero_top - 104, 140, 100))
+        self.orb_view.setLogoText_("M")
+        self.orb_view.setClickable_(True)
+        self.orb_view.setOnClick_(self._floating_stop_clicked)
+        root.addSubview_(self.orb_view)
+
+        self.ui_label(root, "MCUAAgent", 168, H - hero_top - 48, 360, 36, size=25.0, weight=0.42,
+                      color=rgba(0.97, 0.98, 1.0, 0.97))
+        self.ui_label(root, "HINT  ASYNC  ·  macOS GUI AGENT", 171, H - hero_top - 68, 400, 18,
+                      size=10.5, weight=0.22, color=rgba(0.68, 0.74, 0.9, 0.72))
+        self.status_pill = StatusPillView.alloc().initWithFrame_(_rect(168, H - hero_top - 96, 450, 32))
+        self.status_pill.setStringValue_("空闲 · 输入任务开始")
+        self.status_pill.setKind_("idle")
+        self.status_pill.setActive_(False)
+        root.addSubview_(self.status_pill)
+        self.status_label = self.status_pill
+        self.badge_label = self.ui_label(root, f"v{__version__} · 权限 … · 2B … · LLM …", W - 382, H - hero_top - 60,
+                                        358, 20, size=10.0, color=rgba(0.68, 0.74, 0.9, 0.68),
+                                        align=AppKit.NSTextAlignmentRight, truncate=True)
+
+        # ---- task capsule row
+        task_top = 148.0
+        task_h = 52.0
+        task_y = H - task_top - task_h
+        card_w = W - 48
+        card = self.ui_card(root, 24, task_y, card_w, task_h, radius=18.0,
+                            fill=(1, 1, 1, 0.075), border=(1, 1, 1, 0.13))
+        btn_w, btn_h = 86.0, 34.0
+        btn_y = (task_h - btn_h) / 2.0
+        stop_x = card_w - 16 - btn_w
+        start_x = stop_x - 10 - btn_w
+        field = AppKit.NSTextField.alloc().initWithFrame_(_rect(22, 11, start_x - 22 - 14, 30))
+        field.setFont_(AppKit.NSFont.systemFontOfSize_weight_(14.5, 0.18))
         field.setPlaceholderString_("输入任务，例如：打开备忘录  /  打开微信，给张三发消息说我到了")
+        try:
+            field.setFocusRingType_(AppKit.NSFocusRingTypeNone)
+        except Exception:
+            pass
         field.setEditable_(True)
         field.setSelectable_(True)
-        field.setBezeled_(True)
-        field.setBezelStyle_(AppKit.NSTextFieldSquareBezel)
-        field.setDrawsBackground_(True)
-        content.addSubview_(field)
+        field.setBezeled_(False)
+        field.setDrawsBackground_(False)
+        field.setTextColor_(rgba(0.97, 0.98, 1.0, 0.96))
+        card.addSubview_(field)
         self.task_field = field
-        self.start_btn = self.ui_button(content, "开始", 740, 687, 88, 32, "onStart:", key="\r", size=13.0)
-        self.stop_btn = self.ui_button(content, "停止", 836, 687, 88, 32, "onStop:", size=13.0)
+        self.start_btn = make_hud_button("开始", self, "onStart:", _rect(start_x, btn_y, btn_w, btn_h),
+                                         style="primary", font_size=13.0)
+        self.start_btn.setKeyEquivalent_("\r")
+        card.addSubview_(self.start_btn)
+        self.stop_btn = make_hud_button("停止", self, "onStop:", _rect(stop_x, btn_y, btn_w, btn_h),
+                                        style="stop", font_size=13.0)
+        self.stop_btn.setEnabled_(False)
+        card.addSubview_(self.stop_btn)
 
-        # ---- row 3: dry-run checkbox + quick actions
-        cb = AppKit.NSButton.checkboxWithTitle_target_action_("Dry-run（只决策，不执行动作）", self, "onDryRun:")
-        cb.setFrame_(_rect(16, 656, 276, 22))
-        cb.setFont_(AppKit.NSFont.systemFontOfSize_(12.0))
-        cb.setState_(0)
-        content.addSubview_(cb)
-        self.dry_checkbox = cb
-        self.ui_button(content, "观察屏幕", 300, 653, 110, 26, "onObserve:")
-        self.ui_button(content, "权限检查", 416, 653, 88, 26, "onCheckPermissions:")
-        self.ui_button(content, "2B 探针", 510, 653, 84, 26, "onProbe:")
-        self.ui_button(content, "打开 runs", 600, 653, 100, 26, "onOpenRuns:")
-        self.ui_button(content, "打开配置", 706, 653, 100, 26, "onOpenConfig:")
-        self.ui_button(content, "清空日志", 812, 653, 112, 26, "onClearLog:")
+        # ---- quick action row
+        quick_top = task_top + task_h + 12.0
+        row_h = 30.0
+        row_y = H - quick_top - row_h
+        sw = AppKit.NSSwitch.alloc().initWithFrame_(_rect(26, row_y + 3, 40, 22))
+        try:
+            sw.setAppearance_(AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua))
+        except Exception:
+            pass
+        sw.setState_(0)
+        sw.setTarget_(self)
+        sw.setAction_("onDryRun:")
+        root.addSubview_(sw)
+        self.dry_checkbox = sw
+        self.ui_label(root, "Dry-run（只决策，不执行动作）", 72, row_y + 2, 206, 24, size=11.8,
+                      color=rgba(0.82, 0.86, 0.96, 0.78))
+        quick = [("观察屏幕", "onObserve:", 88), ("权限检查", "onCheckPermissions:", 88),
+                 ("2B 探针", "onProbe:", 76), ("打开 runs", "onOpenRuns:", 92),
+                 ("打开配置", "onOpenConfig:", 92), ("清空日志", "onClearLog:", 84)]
+        gap = 8.0
+        total = sum(q[2] for q in quick) + gap * (len(quick) - 1)
+        qx = W - 24 - total
+        for title, action, w in quick:
+            self.ui_pill_button(root, title, qx, row_y + 1, w, 28, action, style="secondary", size=11.5)
+            qx += w + gap
 
-        # ---- log view (left)
-        log_x, log_y, log_w, log_h = 16, 50, 510, 594
-        scroll = AppKit.NSScrollView.alloc().initWithFrame_(_rect(log_x, log_y, log_w, log_h))
-        scroll.setBorderType_(AppKit.NSBezelBorder)
-        scroll.setHasVerticalScroller_(True)
-        scroll.setHasHorizontalScroller_(False)
-        scroll.setAutohidesScrollers_(True)
-        scroll.setDrawsBackground_(True)
-        tv = AppKit.NSTextView.alloc().initWithFrame_(_rect(0, 0, log_w - 16, log_h - 16))
+        # ---- content cards: log (left) + preview (right)
+        content_top = 256.0
+        content_bottom = 52.0
+        content_h = H - content_top - content_bottom
+        content_y = content_bottom
+        log_w = 556.0
+        gap_cards = 16.0
+        prev_w = W - 48 - log_w - gap_cards
+        prev_x = 24 + log_w + gap_cards
+
+        log_card = self.ui_card(root, 24, content_y, log_w, content_h, radius=18.0,
+                                fill=(0.02, 0.03, 0.06, 0.44), border=(1, 1, 1, 0.10))
+        self.ui_label(log_card, "运行日志", 18, content_h - 34, 160, 22, size=12.5, weight=0.3,
+                      color=rgba(0.9, 0.94, 1.0, 0.88))
+        self.ui_label(log_card, "LIVE LOG", log_w - 112, content_h - 32, 94, 18, size=9.5, weight=0.24,
+                      color=rgba(0.6, 0.68, 0.88, 0.55), align=AppKit.NSTextAlignmentRight)
+        scroll = AppKit.NSScrollView.alloc().initWithFrame_(_rect(10, 10, log_w - 20, content_h - 46))
+        try:
+            scroll.setBorderType_(AppKit.NSNoBorder)
+            scroll.setDrawsBackground_(False)
+            scroll.setHasVerticalScroller_(True)
+            scroll.setHasHorizontalScroller_(False)
+            scroll.setAutohidesScrollers_(True)
+            scroll.setScrollerStyle_(AppKit.NSScrollerStyleOverlay)
+            scroll.setWantsLayer_(True)
+            scroll.layer().setCornerRadius_(10.0)
+            scroll.layer().setBackgroundColor_(rgba(0.0, 0.0, 0.0, 0.16).CGColor())
+            scroll.layer().setMasksToBounds_(True)
+        except Exception:
+            pass
+        tv = AppKit.NSTextView.alloc().initWithFrame_(_rect(0, 0, log_w - 20, content_h - 46))
         tv.setEditable_(False)
         tv.setSelectable_(True)
         tv.setRichText_(False)
         tv.setUsesFontPanel_(False)
         monofont = AppKit.NSFont.fontWithName_size_("Menlo", 10.5) or AppKit.NSFont.userFixedPitchFontOfSize_(10.5)
         tv.setFont_(monofont)
-        tv.setTextColor_(AppKit.NSColor.labelColor())
-        tv.setBackgroundColor_(AppKit.NSColor.textBackgroundColor())
-        tv.setDrawsBackground_(True)
+        tv.setTextColor_(rgba(0.84, 0.89, 1.0, 0.88))
+        tv.setBackgroundColor_(AppKit.NSColor.clearColor())
+        tv.setDrawsBackground_(False)
         tv.setVerticallyResizable_(True)
         tv.setHorizontallyResizable_(False)
         tv.setAutoresizingMask_(AppKit.NSViewWidthSizable)
@@ -390,53 +594,56 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         tc.setContainerSize_(AppKit.NSMakeSize(log_w, 10_000_000))
         tc.setWidthTracksTextView_(True)
         tc.setHeightTracksTextView_(False)
-        tv.setTextContainerInset_(AppKit.NSMakeSize(6, 6))
+        tv.setTextContainerInset_(AppKit.NSMakeSize(10, 10))
         scroll.setDocumentView_(tv)
-        content.addSubview_(scroll)
+        log_card.addSubview_(scroll)
         self.log_view = tv
         tv.setString_(
             f"MCUAAgent v{__version__} · 就绪。\n"
-            "1) 输入任务，点击「开始」（或先勾选 Dry-run 只做观测 + 规划 + 一次 2B 决策）。\n"
-            "2) 危险动作 / 发送消息默认被 SafetyGuard 拦截；发送白名单在 .env（MCUAAGENT_ALLOWED_CONTACTS）或配置中设置。\n"
-            "3) 整屏模式：右侧预览为整屏截图 + marks 徽章（徽章数字 = 候选排名，与 id 后缀一致，如 ax_3 / dom_3）；候选来自所有可见窗口与 Dock。\n"
-            "4) 点「开始」后主窗口会自动隐藏并把焦点还给下层应用（Dry-run 也一样，避免观测到 MCUAAgent 自己 / 遮挡画面），完成后自动重新显示；运行中可从菜单栏图标「停止当前任务」。\n"
+            "1) 输入任务，点击「开始」（或先勾选 Dry-run 只做观测 + 规划）。\n"
+            "2) 危险动作 / 发送消息默认被 SafetyGuard 拦截；发送白名单在配置中设置。\n"
+            "3) 运行中顶部会显示 cncontrol 风格悬浮 orb + 状态胶囊，点击 orb 可停止任务；主窗口单屏时自动隐藏，完成后恢复。\n"
+            "4) 整屏模式：右侧预览为整屏截图 + marks 徽章（徽章数字 = 候选排名）。\n"
         )
         self._log_text = str(tv.string())
 
-        # ---- preview (right)
-        px, pw = 542, 382
-        pv = AppKit.NSImageView.alloc().initWithFrame_(_rect(px, 356, pw, 288))
+        prev_card = self.ui_card(root, prev_x, content_y, prev_w, content_h, radius=18.0,
+                                 fill=(0.02, 0.03, 0.06, 0.44), border=(1, 1, 1, 0.10))
+        self.ui_label(prev_card, "实时预览", 18, content_h - 34, 160, 22, size=12.5, weight=0.3,
+                      color=rgba(0.9, 0.94, 1.0, 0.88))
+        self.ui_label(prev_card, "SCREEN", prev_w - 102, content_h - 32, 84, 18, size=9.5, weight=0.24,
+                      color=rgba(0.6, 0.68, 0.88, 0.55), align=AppKit.NSTextAlignmentRight)
+        self.caption_label = self.ui_label(prev_card, "点击「观察屏幕」或开始任务", 16, content_h - 58,
+                                           prev_w - 32, 18, size=11.0, color=rgba(0.72, 0.8, 0.96, 0.7),
+                                           truncate=True)
+        pv = AppKit.NSImageView.alloc().initWithFrame_(_rect(12, 14, prev_w - 24, content_h - 82))
         pv.setImageScaling_(AppKit.NSImageScaleProportionallyUpOrDown)
-        pv.setImageFrameStyle_(AppKit.NSImageFramePhoto)
+        pv.setImageFrameStyle_(AppKit.NSImageFrameNone)
         pv.setEditable_(False)
         try:
             pv.setAnimates_(False)
+            pv.setWantsLayer_(True)
+            pv.layer().setCornerRadius_(12.0)
+            pv.layer().setMasksToBounds_(True)
+            pv.layer().setBackgroundColor_(rgba(0.0, 0.0, 0.0, 0.24).CGColor())
         except Exception:
             pass
-        content.addSubview_(pv)
+        prev_card.addSubview_(pv)
         self.preview_view = pv
-        self.caption_label = self.ui_label(content, "（尚无预览：点击「观察当前窗口」或开始任务）", px, 332, pw, 20, size=11.5,
-                                         color=AppKit.NSColor.secondaryLabelColor(), truncate=True)
-        hint_color = AppKit.NSColor.secondaryLabelColor()
-        self.ui_label(content, "预览说明", px, 300, pw, 18, size=11.5, bold=True, color=hint_color)
-        self.ui_label(content, "· 整屏截图；徽章数字 = 候选排名；id = 来源_排名（如 ax_3）", px, 280, pw, 18, size=11.0, color=hint_color, truncate=True)
-        self.ui_label(content, "· 候选跨所有可见窗口 + Dock；被遮挡窗口不参与，点前复核遮挡", px, 260, pw, 18, size=11.0, color=hint_color, truncate=True)
-        self.ui_label(content, "· AXPress 优先，失败再 CGEvent 屏幕坐标点击；中文走剪贴板", px, 240, pw, 18, size=11.0, color=hint_color, truncate=True)
-        self.ui_label(content, "· ≤15 步 · 重试 ≤2 · 兜底 ≤3；「停止」在步骤间生效", px, 220, pw, 18, size=11.0, color=hint_color, truncate=True)
 
-        # ---- bottom row: trace path + last trace / refresh
-        self.trace_label = self.ui_label(content, "trace：—", 16, 16, 696, 18, size=11.0,
-                                       color=AppKit.NSColor.secondaryLabelColor(), truncate=True)
-        self.last_trace_btn = self.ui_button(content, "打开最近 trace", 720, 11, 110, 26, "onOpenLastTrace:", size=11.5)
+        # ---- footer: trace path + secondary controls
+        self.trace_label = self.ui_label(root, "trace：—", 26, 14, W - 300, 20, size=10.5,
+                                         color=rgba(0.62, 0.7, 0.9, 0.62), truncate=True)
+        self.last_trace_btn = self.ui_pill_button(root, "打开最近 trace", W - 24 - 104 - 8 - 128, 11, 128, 26,
+                                                  "onOpenLastTrace:", style="secondary", size=11.2)
         self.last_trace_btn.setEnabled_(False)
-        self.ui_button(content, "刷新状态", 838, 11, 86, 26, "onRefreshStatus:", size=11.5)
+        self.ui_pill_button(root, "刷新状态", W - 24 - 104, 11, 104, 26, "onRefreshStatus:",
+                            style="secondary", size=11.2)
 
     # ================================================================ multi-display helpers
-    def ui_place_window(self, win):
-        """Center the window on the resolved GUI display (gui.display=other -> the display not being controlled)."""
+    def _screen_for_display(self, display_id: int):
         try:
-            target = int(self._gui_display_id or 0)
-            screen = None
+            target = int(display_id or 0)
             if target:
                 for s in AppKit.NSScreen.screens() or []:
                     try:
@@ -444,15 +651,25 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
                     except Exception:
                         num = 0
                     if num == target:
-                        screen = s
-                        break
+                        return s
+        except Exception:
+            pass
+        return None
+
+    def _screen_for_gui(self):
+        scr = self._screen_for_display(self._gui_display_id)
+        return scr or AppKit.NSScreen.mainScreen()
+
+    def ui_place_window(self, win):
+        try:
+            screen = self._screen_for_gui()
             if screen is None:
                 win.center()
                 return
             vf = screen.visibleFrame()
             fs = win.frame().size
             x = vf.origin.x + max(0.0, (vf.size.width - fs.width) / 2.0)
-            y = vf.origin.y + max(0.0, (vf.size.height - fs.height) / 2.0)
+            y = vf.origin.y + max(0.0, (vf.size.height - fs.height) / 2.0 + 8.0)
             win.setFrameOrigin_(AppKit.NSMakePoint(x, y))
         except Exception:
             try:
@@ -461,7 +678,6 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
                 pass
 
     def window_on_controlled_display(self) -> bool:
-        """True if the MCUAAgent window is currently on the same display the agent is controlling."""
         try:
             if self.window is None or not self._ctrl_display_id:
                 return True
@@ -487,7 +703,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
                 )
             else:
                 self.ui_append_log(
-                    f"单屏模式：受控屏幕与主窗口都在显示器 #{ctrl_idx}；点「开始」后主窗口会自动隐藏，完成后恢复显示。"
+                    f"单屏模式：受控屏幕与主窗口都在显示器 #{ctrl_idx}；运行任务时主窗口自动隐藏，顶部悬浮 orb 显示进度并可点击停止。"
                 )
         except Exception:
             pass
@@ -522,8 +738,6 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         if self.window is None:
             return
         if self.controller is not None and self.controller.busy and self._hidden_by_agent:
-            # A task is running with the window hidden on purpose: re-opening it would occlude the
-            # desktop and make MCUAAgent itself the frontmost app. Beep instead; use "停止当前任务" to abort.
             try:
                 AppKit.NSSound.beep()
             except Exception:
@@ -539,18 +753,29 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             self.window.makeFirstResponder_(self.task_field)
 
     # ================================================================ actions
+    def _floating_stop(self):
+        if self.controller is not None and self.controller.busy:
+            self.controller.stop()
+            if self.floating_hud is not None and self.floating_hud.visible:
+                self.floating_hud.update(kind="busy", status_text="正在停止")
+
+    def _floating_stop_clicked(self):
+        if self._state == "running":
+            self._floating_stop()
+
     def onStart_(self, sender):
         task = str(self.task_field.stringValue() or "").strip()
         if not task:
             self.ui_append_log("⚠ 请先输入任务，例如：打开备忘录")
             return
-        dry = bool(self.dry_checkbox.state())
+        try:
+            dry = bool(self.dry_checkbox.state())
+        except Exception:
+            dry = False
         if self.controller.busy:
-            self.controller.run_task(task, dry_run=dry)  # just logs the "busy" hint
+            self.controller.run_task(task, dry_run=dry)
             return
         if self.window is not None and self.window.isVisible() and self._hide_on_same and self.window_on_controlled_display():
-            # 同屏：启动前先把主窗口隐藏并把焦点还给下层应用（Dry-run 也一样，否则观测到的
-            # 最前台应用就是 MCUAAgent 自己，画面也被自己的窗口挡住）。稍等 0.25 s 再启动任务线程。
             self._hidden_by_agent = True
             self.window.orderOut_(None)
             try:
@@ -559,8 +784,6 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
                 pass
             AppHelper.callLater(0.25, self._start_task_after_hide, task, dry)
         else:
-            # 多屏：主窗口在另一块屏幕，保持显示展示实时日志/预览，不遮挡受控屏幕；把激活让回给
-            # 受控屏幕上的应用（不会让 MCUAAgent 成为全局前台应用；受控屏幕的前台应用由窗口栈判定）。
             AppHelper.callLater(0.05, self._start_task_after_hide, task, dry)
             try:
                 if hasattr(AppKit.NSApp, "deactivate"):
@@ -592,7 +815,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             self.ui_append_log("当前没有正在运行的任务。")
 
     def onDryRun_(self, sender):
-        pass  # read on Start
+        pass
 
     def onObserve_(self, sender):
         self.controller.observe_once()
@@ -626,6 +849,11 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
 
     def onQuit_(self, sender):
         try:
+            if self.floating_hud is not None:
+                self.floating_hud.hide()
+        except Exception:
+            pass
+        try:
             self.controller.stop()
         except Exception:
             pass
@@ -638,7 +866,6 @@ def main(config_path: Optional[str] = None, runs_dir: Optional[str] = None) -> i
         print("mcuaagent gui 只支持 macOS", file=sys.stderr)
         return 2
     app = AppKit.NSApplication.sharedApplication()
-    # Accessory: no Dock icon, no app menu bar; lives in the macOS menu bar via NSStatusItem.
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     delegate = MCUAAgentAppDelegate.alloc().init()
     delegate.config_path = config_path

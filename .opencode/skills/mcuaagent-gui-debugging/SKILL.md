@@ -169,6 +169,14 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
   regenerated; no screenshots/base64 stored, secrets redacted, success/aborted runs skipped, env-only failures
   get low confidence / not generalizable.
 
+## 4.6 GUI / call-animation HUD（cncontrol 风格，`mcuaagent/gui/orb.py` + `app.py`）
+
+- 主窗口已重做为暗色 HUD：`NSVisualEffectView(HUDWindow)` + 蓝紫氛围光；顶部 `OrbHUDView`（140×100）完整移植 cncontrol 通话 orb 动画：呼吸缩放、径向 accent glow、两圈扩张 pulse rings、两条反向旋转 angular-gradient 轨道弧、玻璃圆盘、thinking/speaking 时 shimmer 扫光、高光椭圆、active 状态点、hover 红色停止态 + “点击停止”胶囊；点击运行中的 orb 等价停止任务（`onStop`）。
+- 任务输入为自绘胶囊卡片 + `HudButton` 胶囊按钮（开始蓝紫渐变 / 停止红色 / 次要半透明）；日志卡与预览卡圆角暗玻璃，颜色亮色文字；Dry-run 用 NSSwitch。
+- 运行中额外显示顶部居中悬浮 HUD（`FloatingHud`：orb 140×100 + 状态胶囊 560×38，非激活 borderless `NSPanel`, `NSStatusWindowLevel`, `sharingType=NSWindowSharingNone` 因此不会被 `screencapture`/模型观测截进去；`ignoresMouseEvents=False` 可点击 orb 停止）。`ui_append_log` 按日志阶段切换 orb kind：`[predictor]/[plan]/[spec]/[obs]`→thinking（琥珀），`[执行 API]/[action]/[text]/[wait]/[draw]`→speaking（蓝）。单屏运行主窗口隐藏时悬浮 orb 可见；多屏时放到 `gui.display` 所在屏。
+- PyObjC 注意：`NSView`/`NSObject` 子类里纯 Python 辅助方法需 `@objc.python_method`（尤其含 keyword-only 参数或 Python 回调）；classmethod 工厂在 PyObjC 会被当 selector，改用模块级 `make_hud_button()`；NSTimer selector 方法必须叫 `tick_`；`NSWindow.setSharingType_(NSWindowSharingNone)` 可确保浮窗不被 screencapture 捕获（实测 pixel 为背景色）。
+- 若 UI 启动崩溃先看 nohup log 的 `objc.BadPrototypeError` / selector 报错；检查 `orb.py` decorators。纯 Python 修改后需重启 GUI 进程（旧 pyc/进程不会自动加载）。
+
 ## 5. Debug commands / evidence collection
 
 ```bash

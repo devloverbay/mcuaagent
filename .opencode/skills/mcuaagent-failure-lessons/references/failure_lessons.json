@@ -1,5 +1,5 @@
 {
-  "updated_at": 1797476125.801506,
+  "updated_at": 1797489962.581752,
   "lessons": [
     {
       "symptom": "打开 WPS 新建成绩单表格模版任务失败，超过最大步数（16/15）被判定 TIMEOUT",
@@ -92,6 +92,24 @@
       "promoted": false,
       "trace_examples": [
         "/Users/apple/InnoPt/LLMandVLXcua/runs/20261217_105420_打开google_com"
+      ]
+    },
+    {
+      "symptom": "任务未完成：删除昨天备忘录时耗尽 25 次 hint 上限，最终超时失败",
+      "root_cause": "规划把目标具体化为点击「昨天」分组下的「性能测试」备忘录，但 trace 中 steps 为空、无任何实际执行记录，说明在 hint 循环中反复尝试定位/确认该候选（或该候选在界面中不存在/不可见）却始终未产生有效动作，25 次 hint 全部消耗在定位阶段，触发 max_hints 上限。",
+      "category": "candidate_missing",
+      "is_generalizable": true,
+      "fix": "在规划阶段先做一次界面扫描，确认目标分组与条目真实存在并记录其可点击坐标/标识；若候选在多次 hint 后仍无法定位，应主动重新扫描界面或调整候选（如按日期分组、按标题模糊匹配），而不是重复同一 hint；同时为定位阶段设置更小的重试预算，超预算即切换策略或上报候选缺失，避免耗尽全局 hint 上限。",
+      "lesson": "候选定位失败时不要重复同一 hint 空转，应先重新扫描界面确认候选存在，再决定换候选或上报缺失。",
+      "confidence": 0.6,
+      "trace_dir": "/Users/apple/InnoPt/LLMandVLXcua/runs/20261217_144437_帮我删除昨天的备忘录",
+      "signature": "f379a7b1bb3b",
+      "count": 1,
+      "first_seen": 1797489962.581752,
+      "last_seen": 1797489962.581752,
+      "promoted": false,
+      "trace_examples": [
+        "/Users/apple/InnoPt/LLMandVLXcua/runs/20261217_144437_帮我删除昨天的备忘录"
       ]
     }
   ]
