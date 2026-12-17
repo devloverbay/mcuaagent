@@ -67,6 +67,10 @@ hint_pipeline:
   max_attempts: 2
   max_hints: 25
   settle_ms: 120
+  navigation_settle_ms: 600
+  navigation_recheck_delay_ms: 500
+  navigation_rechecks: 6
+  open_app_settle_ms: 900
   recheck_delay_ms: 250
   pixel_diff_threshold: 0.004
   roi_margin_norm: 12

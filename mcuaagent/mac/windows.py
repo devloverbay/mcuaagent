@@ -322,11 +322,30 @@ def find_windows_for_pid(pid: int, min_size: tuple[int, int] = (120, 80)) -> lis
     return out
 
 
+def _is_fullscreen_passthrough_overlay(w: WindowInfo) -> bool:
+    """Dock layer-20 and Notification Center layer-21 keep full-screen transparent overlay windows that do not
+    intercept normal mouse clicks; treating them as the hit target mis-binds activation/occlusion checks."""
+    if w.layer <= 0:
+        return False
+    try:
+        scr = screen_rect(1)
+        return w.bounds.area >= 0.80 * scr.area
+    except Exception:
+        return False
+
+
 def hit_test_window_at(x: float, y: float) -> Optional[WindowInfo]:
-    """Topmost on-screen window containing the global point (front-to-back scan)."""
+    """Topmost on-screen window containing the global point (front-to-back scan, skipping full-screen
+    passthrough overlays such as Dock / Notification Center)."""
+    scr = screen_rect(1)
+    dock_band_y = scr.y + scr.h - 90.0
     for w in list_windows(on_screen_only=True):
         if w.alpha <= 0.01:
             continue
+        if _is_fullscreen_passthrough_overlay(w):
+            # full-screen Dock overlay DOES receive clicks in the bottom icon strip; other overlays are passthrough
+            if not (w.owner_name in ("程序坞", "Dock") and y >= dock_band_y):
+                continue
         if w.bounds.contains_point(x, y):
             return w
     return None

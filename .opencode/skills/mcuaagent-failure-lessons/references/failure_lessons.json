@@ -1,5 +1,5 @@
 {
-  "updated_at": 1797437589.815999,
+  "updated_at": 1797476125.801506,
   "lessons": [
     {
       "symptom": "打开 WPS 新建成绩单表格模版任务失败，超过最大步数（16/15）被判定 TIMEOUT",
@@ -75,6 +75,24 @@
         "/Users/apple/InnoPt/LLMandVLXcua/runs/20261217_001147_帮我考试"
       ],
       "unsafe_advice": true
+    },
+    {
+      "symptom": "任务“打开google.com”最终失败，页面实际已在加载但流程未判定完成",
+      "root_cause": "规划/预测器在地址栏已输入 google.com 并回车、页面正在加载时，仍要求给出下一步按键 hint；Predictor 认为无需再操作（应等待加载），但流程没有“等待/完成”这一合法动作或终止判定，导致无有效 hint 而失败",
+      "category": "planning",
+      "is_generalizable": true,
+      "fix": "在规划与执行循环中显式支持“等待/观察”动作与完成判定：当视觉证据显示目标 URL 已输入且页面加载中（进度条可见）时，应输出 wait 动作并轮询页面加载状态，加载完成后判定任务成功；同时把“无需再按键”这类结论映射为 wait 而非空 hint 失败",
+      "lesson": "当目标动作已生效、只剩异步加载时，规划器必须能输出 wait/完成判定，而不是因无下一步按键而报错",
+      "confidence": 0.8,
+      "trace_dir": "/Users/apple/InnoPt/LLMandVLXcua/runs/20261217_105420_打开google_com",
+      "signature": "57f9a4b70ddb",
+      "count": 1,
+      "first_seen": 1797476125.801506,
+      "last_seen": 1797476125.801506,
+      "promoted": false,
+      "trace_examples": [
+        "/Users/apple/InnoPt/LLMandVLXcua/runs/20261217_105420_打开google_com"
+      ]
     }
   ]
 }

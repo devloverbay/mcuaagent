@@ -13,6 +13,7 @@ Both clients are async (`httpx.AsyncClient`) with independent endpoints/models/k
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, Optional
 
@@ -30,10 +31,12 @@ ACTION_ALIASES = {
     "press": "key", "press_key": "key", "shortcut": "key", "key": "key", "hotkey": "key",
     "open": "open_app", "open_app": "open_app", "launch": "open_app", "app": "open_app",
     "scroll": "scroll", "swipe": "scroll",
+    "wait": "wait", "sleep": "wait", "delay": "wait", "等待": "wait", "noop": "wait", "none": "wait",
 }
 ALLOWED_HINT_ACTIONS = {"click", "right_click", "double_click", "type", "type_and_enter", "type_and_send",
-                        "key", "open_app", "scroll"}
+                        "key", "open_app", "scroll", "wait"}
 NEED_POINT_ACTIONS = {"click", "right_click", "double_click", "type", "type_and_enter", "type_and_send"}
+_KEY_RE = re.compile(r"^(?:[A-Za-z0-9_+\-`'\[\]\\;,./ ]|tab|return|enter|escape|esc|space|delete|backspace|up|down|left|right|home|end|pageup|pagedown|f(?:[1-9]|1[0-2]))+$", re.I)
 
 
 def normalize_action(v: Any, default: str = "click") -> str:
@@ -181,6 +184,7 @@ class PredictorAPIClient(_AsyncRoleClient):
             mark = "  <-- 当前 cursor" if i == cursor else ""
             lines.append(f"{i}. [{s.get('action_hint')}{', need_text' if s.get('need_text') else ''}] {s.get('instruction')}{mark}")
         lines.append(f"当前 cursor={cursor}（0-based；cursor>=步骤数表示所有计划步骤都已执行，进入完成检查）")
+        lines.append("完成条件 done_rule：" + json.dumps(plan_dict.get("done_rule") or {}, ensure_ascii=False)[:600])
         lines.append("已经执行了什么（结构化记录）：" + json.dumps(executed[-12:], ensure_ascii=False)[:5000])
         if previous_failure:
             lines.append("最近一次失败/未生效的情况：" + json.dumps(previous_failure, ensure_ascii=False)[:1200])
@@ -188,20 +192,22 @@ class PredictorAPIClient(_AsyncRoleClient):
             "只输出一个合法 JSON 对象，schema：\n"
             '{"step_index":0-based的计划步骤下标（或 len(steps) 表示计划步骤已全部完成）,'
             '"task_complete":false,"needs_replan":false,"prev_step_ok":true,"reason":"简短原因",'
-            '"hint":null 或 {"action":"click|right_click|double_click|type|type_and_enter|type_and_send|key|open_app|scroll",'
+            '"hint":null 或 {"action":"click|right_click|double_click|type|type_and_enter|type_and_send|key|open_app|scroll|wait",'
             '"target":"目标控件的可见文字/位置/外观描述","context":"补充上下文/消歧",'
             '"done_when":"做完这一步预期看到的界面变化","text":"输入文字（仅type类）","keys":"快捷键（仅key）",'
-            '"dy":0,"dx":0,"confidence":0.0到1.0}}\n'
+            '"dy":0,"dx":0,"wait_ms":500到3000,"confidence":0.0到1.0}}\n'
             "规则：\n"
             "- 你是 Predictor，只输出关键动作提示，绝对不要输出任何像素/坐标数值；\n"
-            "- 如果当前截图已经满足任务目标（或所有计划步骤完成且目标达成），task_complete=true 且 hint=null，step_index=len(steps)；\n"
+            "- 如果当前截图已经满足任务目标（或所有计划步骤完成且目标达成），task_complete=true 且 hint=null，step_index=len(steps)；task_complete 前必须逐项核对用户任务与 done_rule：任务要求打开的具体网址/域名/文件名/数字/文字必须与截图中实际显示完全一致（例如 example.com ≠ example.org，页面标题/内容相似不算完成）；最近步骤执行失败、未确认生效或仍有遮挡弹窗时不要判定完成；本地还会用 done_rule 校验，未满足会被打回；\n"
             "- 如果截图与计划明显不符/当前步骤无法推进/需要改计划，needs_replan=true 且 hint=null；\n"
+            "- 其余情况必须给 hint：上一步已生效但页面正在加载/动画/等待响应，或需要稍等再看结果，给 action=wait, wait_ms=500到3000, target 写「等待…加载」；不要既不完成也不重规划又不给 hint；\n"
             "- 每次只给一个下一步关键动作 hint；已成功执行过的动作不要重复；失败尝试要换目标描述或策略；\n"
-            "- 需要打开/切到某应用时给 action=open_app, target=应用名（不用 hint 坐标）；纯快捷键用 action=key, keys 填如 cmd+s/return；\n"
+            "- 需要打开/切到某应用时给 action=open_app, target=应用名（不用 hint 坐标）；纯快捷键用 action=key, keys 必须是合法组合键如 cmd+s / cmd+l / return / escape / space / tab / down（不能写「Safari 当前标签页」之类描述）；\n"
             "- 输入文字用 type/type_and_enter/type_and_send，target 描述输入框，text 给最终文字（表格数据用 \\t 分列、\\n 分行，单元格只写纯值）；"
             "type_and_send 仅用于聊天/邮件发送，地址栏/搜索/文件名用 type_and_enter 或 type；\n"
             "- 点击选项/按钮时 target 必须描述真正可点击的控件本身（例如「题目下方请选择：A 小按钮」），不要把纯展示文字当按钮；\n"
-            "- prev_step_ok 表示结合当前截图看上一条 executed 记录是否真的生效。"
+            "- prev_step_ok：结合截图判断 executed 最后一条是否真的生效；若 type_and_enter 后地址栏/窗口标题已变化、出现加载进度条，说明已生效（应给 wait 或下一步），"
+            "不要因为页面还空白就判定未生效并重复输入；小字看不清时优先看地址栏变化/进度条/窗口标题。"
         )
         system = "你是 MCUAAgent 的 Predictor（预测+校验大脑）。你只看目标/计划/已执行记录/当前截图，输出结构化 hint JSON，不给坐标。"
         data = await self._chat_json(system, "\n".join(lines), image_data_url, max_tokens=self.max_tokens)
@@ -217,6 +223,7 @@ def parse_predictor_reply(data: Any, *, n_steps: int, fallback_cursor: int = 0) 
     if isinstance(raw_hint, str) and not raw_hint.strip():
         raw_hint = None
     hint = None
+    invalid_hint = ""
     if isinstance(raw_hint, dict):
         action = normalize_action(raw_hint.get("action") or raw_hint.get("type") or "click")
         target = str(raw_hint.get("target") or raw_hint.get("target_text") or raw_hint.get("text_target") or "").strip()
@@ -231,14 +238,20 @@ def parse_predictor_reply(data: Any, *, n_steps: int, fallback_cursor: int = 0) 
             "keys": keys[:80],
             "confidence": _opt01(raw_hint.get("confidence"), 0.7),
         }
-        for k in ("dy", "dx", "duration_s", "speed"):
+        for k in ("dy", "dx", "duration_s", "speed", "wait_ms"):
             v = raw_hint.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 hint[k] = float(v)
         if action == "open_app" and not hint["target"]:
             hint["target"] = str(raw_hint.get("app_target") or raw_hint.get("app") or "").strip()[:120]
-        if action == "key" and not hint["keys"] and hint["target"]:
-            hint["keys"] = hint["target"][:80]
+        if action == "wait":
+            hint["wait_ms"] = max(200.0, min(5000.0, float(hint.get("wait_ms", data.get("wait_ms", 800)) or 800)))
+        if action == "key":
+            if not hint["keys"] and hint["target"]:
+                hint["keys"] = hint["target"].strip()
+            if not hint["keys"] or len(hint["keys"]) > 40 or not _KEY_RE.match(hint["keys"]):
+                invalid_hint = f"key hint 的 keys 不是合法组合键: {hint['keys']!r}（应如 cmd+s / return / escape）"
+                hint = None
     # normalize step_index; accept step_id-style or cursor keys
     si = data.get("step_index", data.get("step", data.get("cursor")))
     try:
@@ -255,6 +268,7 @@ def parse_predictor_reply(data: Any, *, n_steps: int, fallback_cursor: int = 0) 
         "prev_step_note": str(data.get("prev_step_note") or "")[:200],
         "reason": str(data.get("reason") or "")[:240],
         "hint": hint,
+        "invalid_hint": invalid_hint,
     }
     if out["task_complete"]:
         out["hint"] = None

@@ -32,6 +32,15 @@ def test_parse_predictor_reply_hint_without_coords():
     assert r2["task_complete"] and r2["hint"] is None and r2["step_index"] == 3
     r3 = parse_predictor_reply({"step_index": 0, "hint": "点击保存按钮"}, n_steps=2)
     assert r3["hint"]["action"] == "click" and r3["hint"]["target"] == "点击保存按钮"
+    # wait action (loading/animation) is allowed; wait_ms clamped
+    r4 = parse_predictor_reply({"step_index": 1, "hint": {"action": "wait", "target": "等待页面加载", "wait_ms": 50}},
+                               n_steps=3)
+    assert r4["hint"]["action"] == "wait" and r4["hint"]["wait_ms"] == 200.0
+    # invalid key combo does not become a blind key press; returned as invalid_hint for Predictor feedback
+    r5 = parse_predictor_reply({"step_index": 1, "hint": {"action": "key", "keys": "Safari 当前标签页"}}, n_steps=3)
+    assert r5["hint"] is None and "不是合法组合键" in r5["invalid_hint"]
+    r6 = parse_predictor_reply({"step_index": 1, "hint": {"action": "key", "keys": "cmd+l"}}, n_steps=3)
+    assert r6["hint"]["keys"] == "cmd+l" and not r6["invalid_hint"]
 
 
 def test_parse_execution_reply_action_point_bbox_and_missing_point():
@@ -280,3 +289,152 @@ def test_hint_runner_unchanged_retries_then_predictor_replan_failure(tmp_path):
     assert predictor.calls[1]["previous_failure"]["reason"].startswith("截图对比无变化")
     assert runner.timings["unchanged"] == 1 and runner.timings["changed"] == 0
     assert planner.replan_calls and "点击后图片无变化" in planner.replan_calls[0]["failure_reason"]
+
+
+def test_popup_window_id_swap_alone_is_not_changed(tmp_path):
+    img = make_image(color=(255, 255, 255), size=(500, 500))
+    obs0 = _screen_obs(img)
+    obs1 = make_obs(phase="after", title="测试窗口", app="WPS Office", bundle="com.kingsoft.wpsoffice.mac", pid=100,
+                    window_id=2, bounds=(0, 0, 1000, 1000), screenshot=img, mode="screen",
+                    screen_bounds=Rect(0, 0, 1000, 1000), windows=[])
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__pixel_diff_threshold=0.004,
+                   hint_pipeline__roi_margin_norm=15)
+    runner = HintPipelineRunner(cfg, planner=_FakePlanner(), executor=_FakeExecutor(), safety=_FakeSafety(),
+                                runs_dir=str(tmp_path))
+    v = runner._verify_change(obs0, obs1, point_norm=(420.0, 420.0), roi_norm=(360.0, 360.0, 120.0, 120.0),
+                              action_type="click")
+    assert v["status"] == "UNCHANGED" and v["ratio"] == 0.0
+    # changing the page/content inside the ROI still counts as CHANGED
+    img2 = img.copy()
+    ImageDraw.Draw(img2).rectangle((200, 200, 240, 240), fill=(0, 0, 0))
+    obs2 = make_obs(phase="after", title="测试窗口", app="WPS Office", bundle="com.kingsoft.wpsoffice.mac", pid=100,
+                    window_id=2, bounds=(0, 0, 1000, 1000), screenshot=img2, mode="screen",
+                    screen_bounds=Rect(0, 0, 1000, 1000), windows=[])
+    v2 = runner._verify_change(obs0, obs2, point_norm=(420.0, 420.0), roi_norm=(360.0, 360.0, 120.0, 120.0),
+                               action_type="click")
+    assert v2["status"] == "CHANGED" and v2["ratio"] > 0.004
+
+
+def test_failed_attempt_passes_fresh_screenshot_to_next_predictor(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).point((10, 10), fill=(0, 0, 0))  # negligible diff outside ROI -> UNCHANGED
+    calls = {"n": 0}
+
+    def fake_capture(cfg, phase):
+        calls["n"] += 1
+        return _screen_obs(img0 if calls["n"] == 1 else img1, phase=phase)
+
+    planner = _FakePlanner()
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "点击", "hint": {"action": "click", "target": "按钮", "confidence": 0.8}},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": False,
+         "reason": "完成", "hint": None},
+    ])
+    execution = _FakeExecution([{"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+                                 "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}])
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__recheck_delay_ms=0,
+                   hint_pipeline__pixel_diff_threshold=0.004, logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=planner, executor=_FakeExecutor(), safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=fake_capture)
+    result = runner.run("测试")
+    assert result.status == "SUCCESS"
+    # 2nd Predictor call must carry the post-attempt screenshot, not the stale initial one
+    assert predictor.calls[1]["image_data_url"] != predictor.calls[0]["image_data_url"]
+    assert calls["n"] == 2  # initial + after failed attempt (recheck disabled)
+
+
+def test_navigation_polls_until_slow_page_finishes_loading(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((190, 190, 260, 260), fill=(0, 0, 0))
+    phases = []
+
+    def fake_capture(cfg, phase):
+        phases.append(phase)
+        # initial -> blank; after return -> still loading (same as before); next recheck -> page loaded
+        return _screen_obs(img0 if len(phases) <= 2 else img1, phase=phase)
+
+    planner = _FakePlanner(plan=Plan(goal="打开 example.org", steps=[
+        PlanStep(1, "在地址栏输入 example.org 并回车", action_hint="type_and_enter", need_text=True, text_intent="example.org")],
+        done_rule={}))
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "输入网址", "hint": {"action": "type_and_enter", "target": "地址栏", "text": "example.org",
+                                      "confidence": 0.9}},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "页面已加载", "hint": None},
+    ])
+    execution = _FakeExecution([{"ok": True, "status": "action", "action": "type_and_enter", "point_norm": [420.0, 420.0],
+                                 "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}])
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__navigation_settle_ms=0,
+                   hint_pipeline__navigation_recheck_delay_ms=1, hint_pipeline__navigation_rechecks=3,
+                   hint_pipeline__recheck_delay_ms=0, hint_pipeline__pixel_diff_threshold=0.004,
+                   logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=planner, executor=_FakeExecutor(), safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=fake_capture)
+    result = runner.run("打开 example.org")
+    assert result.status == "SUCCESS"
+    assert phases == ["initial", "after", "after_recheck"]  # polled until page change
+    assert runner.timings["changed"] == 1 and runner.timings["unchanged"] == 0
+
+
+class _FakeRuleEngine:
+    def __init__(self, replies):
+        self.replies = list(replies)
+
+    def rule_done(self, plan, obs):
+        return self.replies.pop(0)
+
+
+def test_predictor_task_complete_is_rejected_when_done_rule_not_met(tmp_path):
+    img = make_image(color=(255, 255, 255), size=(500, 500))
+    planner = _FakePlanner(plan=Plan(goal="打开 example.org", steps=[PlanStep(1, "打开网站", action_hint="open_app")],
+                                     done_rule={"type": "all", "checks": [{"type": "text_visible", "value": "example.org"}]}))
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "误判完成", "hint": None},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "确认完成", "hint": None},
+    ])
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__max_hints=5, logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=planner, executor=_FakeExecutor(), safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=_FakeExecution([]),
+                                capture_fn=lambda cfg, phase: _screen_obs(img, phase=phase),
+                                rule_engine=_FakeRuleEngine([False, True]))
+    result = runner.run("打开 example.org")
+    assert result.status == "SUCCESS" and result.done_source == "predictor"
+    assert len(predictor.calls) == 2
+    assert "done_rule" in predictor.calls[1]["previous_failure"]["reason"]
+    assert runner.timings.get("completion_rejects") == 1
+
+
+def test_execution_api_repeating_same_point_after_no_change_is_skipped(tmp_path):
+    img = make_image(color=(255, 255, 255), size=(500, 500))
+    planner = _FakePlanner()
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "点击", "hint": {"action": "click", "target": "按钮", "confidence": 0.8}},
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": True,
+         "reason": "仍未变化", "hint": None},
+    ])
+    same = {"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+            "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}
+    execution = _FakeExecution([same, dict(same)])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__max_attempts=2, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__recheck_delay_ms=0,
+                   hint_pipeline__pixel_diff_threshold=0.004, logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=planner, executor=executor, safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=lambda cfg, phase: _screen_obs(img, phase=phase))
+    result = runner.run("测试")
+    assert result.status == "FAILED" and result.attribution == "PLAN_WRONG"
+    assert len(execution.calls) == 2  # attempts still ask execution API with previous_attempts
+    assert len(executor.clicks) == 1  # duplicate identical click was skipped
+    assert runner.timings["attempts"] == 2 and runner.timings["unchanged"] == 2

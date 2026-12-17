@@ -68,7 +68,7 @@ def build_agent(
         # 独立执行 API(hint+一张图，纯坐标点击)；不读 AX 树/OCR/候选。
         orchestrator = HintPipelineRunner(
             cfg, planner=planner, executor=executor, safety=safety,
-            on_event=on_event, runs_dir=runs_dir, should_stop=should_stop,
+            on_event=on_event, runs_dir=runs_dir, should_stop=should_stop, rule_engine=rule_engine,
         )
     elif bool(cfg.get("speculation.enabled", False)) and callable(getattr(client, "complete_json", None)):
         # 全 DeepSeek + 2–3 路超前推理滚动窗口（替代阻塞式单步决策主循环）

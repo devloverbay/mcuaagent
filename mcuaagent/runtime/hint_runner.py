@@ -36,7 +36,7 @@ from ..mac import capture, windows
 from ..mac.capture import data_url_from_pil
 from ..models import AXTree, ActionResult, Candidate, Observation, Plan, PlanStep, Rect, TaskResult
 from ..safety.guard import SafetyGuard
-from ..verify.rules import a_hash_hex, region_diff_ratio
+from ..verify.rules import EXPLICIT_CHECK_TYPES, RuleEngine, a_hash_hex, region_diff_ratio
 from .trace import TraceWriter
 
 
@@ -57,7 +57,9 @@ def capture_light_observation(cfg: Any, phase: str = "before") -> Observation:
     img = capture.capture_screen_pil(timeout_s=float(get("obs.capture_timeout_s", 8.0) or 8.0), display_index=display_index)
     wins = windows.list_windows(on_screen_only=True)
     stack = [w for w in wins if w.alpha > 0.05 and _overlap(w.bounds, scr) > 0]
-    ordered = [w for _, w in sorted(enumerate(stack), key=lambda p: (-p[1].layer, p[0]))]
+    # keep CGWindowList front-to-back order (same as hit_test_window_at); full-screen passthrough overlays
+    # (Dock / Notification Center full-screen layer-20/21 windows) are skipped when choosing top normal window
+    ordered = list(stack)
     mypid = os.getpid()
     try:
         run_meta = {int(a.get("pid", 0)): a for a in windows.running_apps() if int(a.get("pid", 0)) > 0}
@@ -76,7 +78,17 @@ def capture_light_observation(cfg: Any, phase: str = "before") -> Observation:
             return False
         return True
 
-    top_win = next((w for w in ordered if _normal(w)), None)
+    # choose the primary window of the frontmost app instead of a transient popup (e.g. Safari address bar
+    # Favorites/Reading List overlay is a separate layer-0 window with an empty title and smaller area)
+    first_norm = next((w for w in ordered if _normal(w)), None)
+    top_win = None
+    if first_norm is not None:
+        same = [w for w in ordered if _normal(w) and int(w.pid) == int(first_norm.pid)]
+        if same:
+            largest = max(w.bounds.area for w in same)
+            top_win = next((w for w in same if w.title and w.bounds.area >= 0.45 * largest), None)
+            if top_win is None:
+                top_win = next((w for w in same if w.bounds.area >= 0.85 * largest), same[0])
     if top_win is not None:
         meta = run_meta.get(top_win.pid) or {}
         bundle = str(meta.get("bundle_id") or "")
@@ -172,6 +184,7 @@ class HintPipelineRunner:
         predictor_client: Optional[PredictorAPIClient] = None,
         execution_client: Optional[ExecutionAPIClient] = None,
         capture_fn: Optional[Callable[[Any, str], Observation]] = None,
+        rule_engine: Any = None,
     ):
         self.cfg = cfg
         get = cfg.get if hasattr(cfg, "get") else (lambda k, d=None: d)
@@ -184,10 +197,15 @@ class HintPipelineRunner:
         self._predictor = predictor_client
         self._execution = execution_client
         self._capture_fn = capture_fn or capture_light_observation
+        self.rule_engine = rule_engine
         self.image_max_side = int(get("hint_pipeline.image_max_side", 1024) or 1024)
         self.max_attempts = max(1, int(get("hint_pipeline.max_attempts", 2) or 2))
         self.max_hints = max(1, int(get("hint_pipeline.max_hints", 25) or 25))
         self.settle_ms = max(0, int(get("hint_pipeline.settle_ms", 120) or 0))
+        self.navigation_settle_ms = max(0, int(get("hint_pipeline.navigation_settle_ms", 600) or 0))
+        self.navigation_recheck_delay_ms = max(0, int(get("hint_pipeline.navigation_recheck_delay_ms", 500) or 0))
+        self.navigation_rechecks = max(0, int(get("hint_pipeline.navigation_rechecks", 6) or 0))
+        self.open_app_settle_ms = max(0, int(get("hint_pipeline.open_app_settle_ms", 900) or 0))
         self.recheck_delay_ms = max(0, int(get("hint_pipeline.recheck_delay_ms", 250) or 0))
         self.pixel_diff_threshold = float(get("hint_pipeline.pixel_diff_threshold", 0.004) or 0.004)
         self.roi_margin_norm = float(get("hint_pipeline.roi_margin_norm", 12.0) or 12.0)
@@ -289,9 +307,21 @@ class HintPipelineRunner:
         return new_plan
 
     def _top_window_at(self, obs: Observation, x_pt: float, y_pt: float):
+        scr = getattr(obs, "screen_bounds", None) or obs.frame_bounds()
+        try:
+            scr_area = scr.area if scr is not None else 0.0
+        except Exception:
+            scr_area = 0.0
         for w in (getattr(obs, "windows", None) or []):
-            if w.alpha > 0.05 and w.bounds.contains_point(x_pt, y_pt):
-                return w
+            if w.alpha <= 0.05 or not w.bounds.contains_point(x_pt, y_pt):
+                continue
+            # full-screen Dock / Notification Center passthrough overlays are not click targets for normal clicks;
+            # the Dock overlay is the real target only in the bottom icon strip (approx last 90pt)
+            if w.layer > 0 and scr_area > 0 and w.bounds.area >= 0.80 * scr_area:
+                in_dock_strip = bool(scr is not None and y_pt >= scr.y + scr.h - 90.0)
+                if not (in_dock_strip and w.owner_name in ("程序坞", "Dock")):
+                    continue
+            return w
         return None
 
     def _point_candidate(self, obs: Observation, point_norm, bbox_norm, action: str, step: PlanStep,
@@ -338,7 +368,7 @@ class HintPipelineRunner:
     async def _perform_hint(self, *, hint: dict, exec_res: Optional[dict], obs: Observation, step: PlanStep,
                             plan: Plan, action: str) -> tuple[ActionResult, list[ActionResult], dict]:
         """Perform the OS action for one execution-API reply. Returns (final_action, sub_actions, meta)."""
-        meta: dict = {"point_norm": None, "roi_norm": None, "error": ""}
+        meta: dict = {"point_norm": None, "roi_norm": None, "error": "", "expected_app": ""}
         sub: list[ActionResult] = []
         exec_step = copy.copy(step)
         mapped = {"click": "click", "right_click": "right_click", "double_click": "double_click",
@@ -406,12 +436,13 @@ class HintPipelineRunner:
             target = str(hint.get("target") or hint.get("text") or (exec_res or {}).get("text") or "").strip()
             if not target:
                 return ActionResult(type="open_app", result="failed", error="hint 缺少 open_app 目标", latency_ms=1), sub, meta
+            meta["expected_app"] = target
             act = await asyncio.to_thread(self.executor.open_app, target, exec_step, plan, obs)
             sub.append(act)
             if act.result == "ok":
-                # open -a returns before the app becomes frontmost; give it a short fixed settle instead of a
-                # long blocking poll (obs after action verifies app/window change; failure goes back to Predictor)
-                await asyncio.sleep(min(0.6, max(0.2, self.open_app_wait_s * 0.1)))
+                # open -a returns before the app becomes frontmost; give it a fixed settle, then obs verifies
+                # that the target app really became frontmost (app_changed alone is not enough if it opened behind)
+                await asyncio.sleep(self.open_app_settle_ms / 1000.0)
             return act, sub, meta
         if action == "scroll":
             dy = float(hint.get("dy", -10) if hint.get("dy") is not None else (exec_res or {}).get("dy", -10) or -10)
@@ -422,7 +453,8 @@ class HintPipelineRunner:
             return act, sub, meta
         return ActionResult(type=action, result="failed", error=f"hint_pipeline 暂不支持动作 {action}（请 replan）", latency_ms=1), sub, meta
 
-    def _verify_change(self, before: Observation, after: Observation, *, point_norm, roi_norm, action_type: str) -> dict:
+    def _verify_change(self, before: Observation, after: Observation, *, point_norm, roi_norm, action_type: str,
+                       expected_app: str = "") -> dict:
         """Single-step success = screenshot comparison shows change (ROI around target + window/app/title change)."""
         t0 = time.perf_counter()
         out: dict[str, Any] = {"status": "UNCHANGED", "method": "roi_pixel_diff", "ratio": 0.0,
@@ -438,7 +470,16 @@ class HintPipelineRunner:
         if b_app != a_app:
             out.update(status="CHANGED", window_changed=True, reason="app_changed")
         elif (b_win is None) != (a_win is None) or (b_win and a_win and (b_win.window_id != a_win.window_id)):
-            out.update(status="CHANGED", window_changed=True, reason="window_changed")
+            # A window-id swap alone is not a successful action: popups/dropdowns are separate windows of the
+            # same app and appear/disappear without the main UI changing. Only count it when the window identity
+            # changed meaningfully (title or bounds), otherwise fall through to pixel comparison below.
+            title_changed = bool((b_win.title if b_win else "") or (a_win.title if a_win else "")) and \
+                ((b_win.title if b_win else "") != (a_win.title if a_win else ""))
+            ba = (b_win.bounds.area if b_win else 0.0) or 0.0
+            aa = (a_win.bounds.area if a_win else 0.0) or 0.0
+            area_changed = bool(ba > 0 and aa > 0 and (aa > ba * 1.25 or aa < ba * 0.8))
+            if title_changed or area_changed:
+                out.update(status="CHANGED", window_changed=True, reason="window_title_changed" if title_changed else "window_changed")
         elif b_win and a_win and ((b_win.title or "") != (a_win.title or "")):
             out.update(status="CHANGED", window_changed=True, reason="window_title_changed")
         if before.screenshot.size != after.screenshot.size:
@@ -447,7 +488,25 @@ class HintPipelineRunner:
             ratio = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=roi_norm,
                                       margin_norm=self.roi_margin_norm, analysis_width=self.analysis_width)
             out["ratio"] = round(ratio, 5)
-            out["status"] = "CHANGED" if ratio > self.pixel_diff_threshold else "UNCHANGED"
+            if ratio > self.pixel_diff_threshold:
+                out["status"] = "CHANGED"
+            else:
+                # Fallback: a dialog/menu may open outside the clicked ROI; check the whole frame for a
+                # substantial visual change (threshold filters out menu-bar clock / caret noise).
+                full = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=None,
+                                         margin_norm=0.0, analysis_width=self.analysis_width)
+                out["full_frame_ratio"] = round(full, 5)
+                if full > self.pixel_diff_threshold:
+                    out.update(status="CHANGED", ratio=round(full, 5), reason="full_frame_diff")
+        if expected_app and out.get("status") == "CHANGED":
+            try:
+                ok = mac_apps.frontmost_matches(self.cfg, expected_app,
+                                                {"bundle_id": after.app_bundle, "name": after.app_name}, after.window)
+            except Exception:
+                ok = False
+            if not ok:
+                out.update(status="UNCHANGED", ratio=0.0, reason=f"open_app_target_not_frontmost:{expected_app}",
+                           window_changed=False)
         self.timings["verify_ms"] += int((time.perf_counter() - t0) * 1000)
         return out
 
@@ -530,6 +589,39 @@ class HintPipelineRunner:
                 if prev_ok is False and executed:
                     self._note(f"  [predictor] 上一步复核未通过：{prev_note[:100]}")
                 if pred.get("task_complete"):
+                    # Objective completion guard: Predictor is vision-only and can mistake similar pages/domains
+                    # (e.g. example.com vs example.org both show "Example Domain"). Before accepting SUCCESS,
+                    # evaluate the plan's explicit done_rule on the latest screenshot (may lazily OCR once).
+                    rej = ""
+                    if self.rule_engine is not None and (plan.done_rule or {}):
+                        try:
+                            checks = [c for c in RuleEngine.extract_checks(plan.done_rule or {})
+                                      if str(c.get("type", "")) in EXPLICIT_CHECK_TYPES]
+                        except Exception:
+                            checks = []
+                        if checks:
+                            try:
+                                ok_done = bool(await asyncio.to_thread(self.rule_engine.rule_done, plan, last_obs))
+                            except Exception:
+                                ok_done = True
+                            if not ok_done:
+                                rej = ("Predictor 判定 task_complete，但本地 done_rule 校验未通过（截图中尚未满足完成条件）："
+                                       + json.dumps(plan.done_rule, ensure_ascii=False)[:400])
+                                self.timings["completion_rejects"] = self.timings.get("completion_rejects", 0) + 1
+                                self._note(f"  [done_rule] task_complete 被拒绝（{self.timings['completion_rejects']}/3）：完成条件尚未满足，回问 Predictor")
+                            else:
+                                self._note("  [done_rule] task_complete 通过本地完成条件校验")
+                    if rej:
+                        hints_used += 1
+                        previous_failure = {"reason": rej[:600], "step_index": cursor, "done_rule": plan.done_rule}
+                        if self.timings.get("completion_rejects", 0) >= 3:
+                            return self._finish(result, "FAILED", detail="完成条件未满足", reason=rej[:240],
+                                                attribution="VERIFY_WRONG", hints_used=hints_used)
+                        if hints_used >= self.max_hints:
+                            return self._finish(result, "FAILED", detail="超过最大 hint 数", reason=rej[:240],
+                                                attribution="TIMEOUT", hints_used=hints_used)
+                        await asyncio.sleep(0.05)
+                        continue
                     return self._finish(result, "SUCCESS", detail="任务完成（Predictor 判定）",
                                         reason=f"task_complete: {str(pred.get('reason') or '')[:160]}",
                                         hints_used=hints_used, done_source="predictor")
@@ -543,9 +635,18 @@ class HintPipelineRunner:
                     continue
                 hint = pred.get("hint")
                 step_index = int(pred.get("step_index", cursor) or 0)
+                if pred.get("invalid_hint"):
+                    hints_used += 1
+                    previous_failure = {"reason": str(pred.get("invalid_hint"))[:240], "step_index": cursor}
+                    self._note(f"  [hint] Predictor 给出了无效 hint：{str(pred.get('invalid_hint'))[:120]} → 回问 Predictor 修正")
+                    await asyncio.sleep(0.05)
+                    continue
                 if not isinstance(hint, dict) or not hint.get("action"):
-                    why = f"Predictor 未给出有效 hint：{pred.get('reason') or ''}"[:240]
-                    return self._finish(result, "FAILED", detail="Predictor 无 hint", reason=why, attribution="PLAN_WRONG", hints_used=hints_used)
+                    # Predictor neither completed, replanned, nor gave a hint (often "waiting for page load"):
+                    # auto-wait briefly and ask again instead of failing the task.
+                    hints_used += 1
+                    hint = {"action": "wait", "wait_ms": 800.0, "target": "等待界面稳定/加载", "confidence": 0.4}
+                    self._note(f"  [hint] Predictor 未给 hint 也未判定完成/重规划（{str(pred.get('reason') or '')[:70]}）→ 自动 wait 800ms 后重问")
                 if not plan.steps:
                     return self._finish(result, "FAILED", detail="计划为空", reason="当前计划没有子目标", attribution="PLAN_WRONG", hints_used=hints_used)
                 if step_index >= len(plan.steps):
@@ -570,15 +671,32 @@ class HintPipelineRunner:
                 if self.trace is not None:
                     self.trace.save_json(f"step_{step_no:03d}_hint.json", {"hint": hint, "step_index": cursor,
                                                                           "predictor": pred, "executed_count": len(executed)})
+                if action == "wait":
+                    try:
+                        wait_ms = max(200.0, min(5000.0, float(hint.get("wait_ms", 800) or 800)))
+                    except (TypeError, ValueError):
+                        wait_ms = 800.0
+                    self._note(f"  [wait] 等待 {wait_ms:.0f}ms 后重新截图预测（{str(hint.get('target') or '界面加载/过渡')[:60]}）")
+                    await asyncio.sleep(wait_ms / 1000.0)
+                    last_obs = await asyncio.to_thread(self._light_observe, "wait", step_no, f"step_{step_no:03d}_wait")
+                    executed.append({"step_id": cursor + 1, "instruction": step.instruction, "hint": hint,
+                                     "attempts": [], "verify": "WAITED", "note": f"wait {wait_ms:.0f}ms"})
+                    previous_failure = None
+                    step_no += 1
+                    continue
 
                 # ---- Executor loop for this hint: async 执行 API calls + local action + pixel-diff verify
                 hint_attempts: list[dict] = []
                 hint_success = False
                 last_after: Optional[Observation] = last_obs
+                current_obs: Observation = last_obs
+                failed_points: list[tuple[str, list[float], str]] = []
                 for attempt in range(1, self.max_attempts + 1):
                     if self._stop():
                         return self._finish(result, "ABORTED", detail="用户停止", reason="stopped by user", attribution="ABORTED", hints_used=hints_used)
-                    before_obs = last_obs if attempt == 1 else last_after or last_obs
+                    # Always use the freshest screenshot (including the result of a failed previous attempt), so the
+                    # execution API can correct a missed point and Predictor never reasons from a stale frame.
+                    before_obs = current_obs
                     exec_res: Optional[dict] = None
                     if action in NEED_POINT_ACTIONS:
                         t_e = time.perf_counter()
@@ -599,6 +717,25 @@ class HintPipelineRunner:
                                                   "execution_api": {k: exec_res.get(k) for k in ("status", "reason")}})
                             self.timings["attempts"] += 1
                             continue
+                        # The execution API sometimes repeats the exact same point on retry even after a
+                        # no-change attempt. Clicking the identical spot on an unchanged screen again is
+                        # pointless (and may toggle/spam the same control) — skip and let Predictor react.
+                        pt = exec_res.get("point_norm")
+                        ph_now = before_obs.screenshot_phash
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                            dup = any(a == action and ph == ph_now and
+                                      abs(float(p0[0]) - float(pt[0])) <= 3.0 and
+                                      abs(float(p0[1]) - float(pt[1])) <= 3.0
+                                      for a, p0, ph in failed_points)
+                            if dup:
+                                hint_attempts.append({"attempt": attempt, "status": "UNCHANGED", "action": action,
+                                                      "point_norm": list(pt), "verify": {"status": "UNKNOWN"},
+                                                      "error": "执行 API 重复相同坐标（截图未变），跳过重复点击",
+                                                      "target": hint.get("target", "")})
+                                self.timings["attempts"] += 1
+                                self.timings["unchanged"] += 1
+                                self._note(f"  [执行 API] attempt={attempt} 与上次失败尝试坐标相同且截图未变 → 跳过重复点击")
+                                continue
                     t_a = time.perf_counter()
                     final_act, sub_actions, meta = await self._perform_hint(
                         hint=hint, exec_res=exec_res, obs=before_obs, step=step, plan=plan, action=action)
@@ -610,26 +747,48 @@ class HintPipelineRunner:
                             "point_norm": meta.get("point_norm"), "roi_norm": meta.get("roi_norm"),
                         })
                     # settle + screenshot compare
+                    keys_low = str(hint.get("keys") or "").lower()
+                    is_nav = action in ("type_and_enter", "type_and_send") or (
+                        action == "key" and ("return" in keys_low or "enter" in keys_low))
                     if final_act.result == "ok":
-                        if self.settle_ms:
-                            await asyncio.sleep(self.settle_ms / 1000.0)
+                        settle_s = (self.navigation_settle_ms if is_nav else self.settle_ms) / 1000.0
+                        if settle_s > 0:
+                            await asyncio.sleep(settle_s)
                         after_obs = await asyncio.to_thread(self._light_observe, "after", step_no, f"step_{step_no:03d}_try{attempt}_after")
                     else:
                         after_obs = None
+                    if after_obs is not None:
+                        # even when verification fails, keep the newest frame for retry / next Predictor
+                        last_after = after_obs
+                        current_obs = after_obs
+                    expected_app = meta.get("expected_app", "")
                     verify = self._verify_change(before_obs, after_obs, point_norm=meta.get("point_norm"),
-                                                 roi_norm=meta.get("roi_norm"), action_type=final_act.type)
+                                                 roi_norm=meta.get("roi_norm"), action_type=final_act.type,
+                                                 expected_app=expected_app)
                     verify["delayed_recheck"] = False
-                    if final_act.result == "ok" and verify.get("status") == "UNCHANGED" and self.recheck_delay_ms > 0:
-                        await asyncio.sleep(self.recheck_delay_ms / 1000.0)
-                        after2 = await asyncio.to_thread(self._light_observe, "after_recheck", step_no, f"step_{step_no:03d}_try{attempt}_after2")
-                        verify2 = self._verify_change(before_obs, after2, point_norm=meta.get("point_norm"),
-                                                      roi_norm=meta.get("roi_norm"), action_type=final_act.type)
-                        verify2["delayed_recheck"] = True
-                        if verify2.get("status") == "CHANGED":
-                            after_obs = after2
-                            verify = verify2
-                        else:
+                    if final_act.result == "ok" and verify.get("status") == "UNCHANGED":
+                        # Navigation/page loads can take several seconds on slow networks: poll more than once
+                        # until the page/screenshot actually changes instead of a single fixed sleep.
+                        n_recheck = self.navigation_rechecks if is_nav else (1 if self.recheck_delay_ms > 0 else 0)
+                        delay_ms = self.navigation_recheck_delay_ms if is_nav else self.recheck_delay_ms
+                        for ri in range(1, n_recheck + 1):
+                            if delay_ms <= 0:
+                                break
+                            await asyncio.sleep(delay_ms / 1000.0)
+                            after2 = await asyncio.to_thread(self._light_observe, "after_recheck", step_no,
+                                                             f"step_{step_no:03d}_try{attempt}_after{ri + 1}")
+                            last_after = after2
+                            current_obs = after2
+                            verify2 = self._verify_change(before_obs, after2, point_norm=meta.get("point_norm"),
+                                                          roi_norm=meta.get("roi_norm"), action_type=final_act.type,
+                                                          expected_app=expected_app)
+                            verify2["delayed_recheck"] = True
+                            if verify2.get("status") == "CHANGED":
+                                after_obs = after2
+                                verify = verify2
+                                break
                             verify["recheck_ratio"] = verify2.get("ratio")
+                            verify["delayed_recheck"] = False
                     if self.trace is not None:
                         self.trace.save_json(f"step_{step_no:03d}_try{attempt}_verify.json", verify)
                     self._note(f"  [verify] single-step={verify.get('status')} ratio={verify.get('ratio')} "
@@ -646,6 +805,8 @@ class HintPipelineRunner:
                         last_after = after_obs
                         break
                     self.timings["unchanged"] += 1
+                    if isinstance(exec_res, dict) and isinstance(exec_res.get("point_norm"), (list, tuple)):
+                        failed_points.append((action, list(exec_res.get("point_norm") or []), before_obs.screenshot_phash))
                     if final_act.result != "ok":
                         self._note(f"  [exec] 动作未成功：{final_act.error or final_act.result}")
                 # ---- hint finished (success or failed): record executed, then Predictor again
