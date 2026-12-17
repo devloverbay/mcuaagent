@@ -146,6 +146,141 @@ def test_execution_grid_two_level_matrix_returns_cell_center_or_refined_point():
     assert res_point["bbox_norm"] == pytest.approx([908.9, 296.9, 13.0, 15.6], abs=0.2)
 
 
+class _BranchPredictor:
+    """Deterministic predictor fake keyed by live / success-prefetch / failure-prefetch mode."""
+
+    def __init__(self, live_replies, success_replies, failure_replies):
+        self.live = list(live_replies)
+        self.success = list(success_replies)
+        self.failure = list(failure_replies)
+        self.calls = []
+
+    async def predict(self, **kw):
+        self.calls.append(kw)
+        if kw.get("speculative_failure"):
+            q = self.failure
+        elif kw.get("speculative"):
+            q = self.success
+        else:
+            q = self.live
+        return q.pop(0) if q else {"ok": False, "error": "no reply", "mode": "live"}
+
+    async def aclose(self):
+        pass
+
+
+def test_direct_first_step_executes_plan_hint_without_live_predictor_wait(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((200, 200, 240, 240), fill=(0, 0, 0))
+    img2 = img1.copy()
+    ImageDraw.Draw(img2).rectangle((260, 260, 300, 300), fill=(0, 0, 0))
+    n_after = {"n": 0}
+
+    def fake_capture(cfg, phase):
+        if phase == "initial":
+            return _screen_obs(img0, phase=phase)
+        n_after["n"] += 1
+        return _screen_obs(img1 if n_after["n"] == 1 else img2, phase=phase)
+
+    plan = Plan(goal="两步", steps=[
+        PlanStep(1, "点击按钮一", action_hint="click"),
+        PlanStep(2, "点击按钮二", action_hint="click"),
+    ], done_rule={})
+    hint2 = {"action": "click", "target": "按钮二", "confidence": 0.9}
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 1, "task_complete": False, "needs_replan": False, "prev_step_ok": True,
+         "reason": "预取第二步", "hint": hint2},
+        {"ok": True, "step_index": 2, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "假设完成", "hint": None},
+        {"ok": True, "step_index": 2, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "真实确认完成", "hint": None},
+    ])
+    same = {"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+            "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}
+    execution = _FakeExecution([dict(same), dict(same)])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__direct_first_step=True,
+                   hint_pipeline__speculative_prefetch=True, hint_pipeline__speculative_prefetch_failure=False,
+                   hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__recheck_delay_ms=0,
+                   hint_pipeline__pixel_diff_threshold=0.004, logging__runs_dir=str(tmp_path))
+    events = []
+    runner = HintPipelineRunner(cfg, planner=_FakePlanner(plan=plan), executor=executor, safety=_FakeSafety(),
+                                on_event=lambda k, d: events.append((k, d)), runs_dir=str(tmp_path),
+                                predictor_client=predictor, execution_client=execution, capture_fn=fake_capture)
+    result = runner.run("两步")
+    assert result.status == "SUCCESS"
+    assert runner.timings["direct_first_steps"] == 1
+    # first hint came from plan step 1 (no live Predictor call before first action)
+    assert execution.calls[0]["hint"]["target"] == "点击按钮一"
+    assert predictor.calls[0].get("speculative") is True
+    # only the final live completion call is non-speculative; second hint came from success prefetch
+    assert len([c for c in predictor.calls if not c.get("speculative")]) == 1
+    assert runner.timings["predictor_calls"] == 1
+    notes = "\n".join(str(d.get("text", "")) for k, d in events if k == "note")
+    assert "[direct] 按计划直接执行第一步" in notes
+
+
+def test_failure_branch_prefetch_used_instead_of_live_predictor_wait(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((200, 200, 240, 240), fill=(0, 0, 0))
+    n_cap = {"n": 0}
+
+    def fake_capture(cfg, phase):
+        n_cap["n"] += 1
+        # initial + after failed hint1 -> unchanged img0; after successful hint2 -> changed img1
+        return _screen_obs(img0 if n_cap["n"] <= 2 else img1, phase=phase)
+
+    plan = Plan(goal="两步", steps=[PlanStep(1, "点击按钮一", action_hint="click")], done_rule={})
+    hint1 = {"action": "click", "target": "按钮一", "confidence": 0.9}
+    hint2 = {"action": "click", "target": "其他按钮", "confidence": 0.85}
+    hint3 = {"action": "click", "target": "不会用到", "confidence": 0.5}
+    predictor = _BranchPredictor(
+        live_replies=[
+            {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+             "reason": "点击", "hint": hint1},
+            {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+             "reason": "完成", "hint": None},
+        ],
+        success_replies=[
+            {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+             "reason": "成功分支假设完成", "hint": None},
+            {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+             "reason": "成功分支完成", "hint": None},
+        ],
+        failure_replies=[
+            {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": False,
+             "reason": "换目标", "hint": hint2},
+            {"ok": True, "step_index": 1, "task_complete": False, "needs_replan": False, "prev_step_ok": False,
+             "reason": "失败分支备用", "hint": hint3},
+        ],
+    )
+    same = {"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+            "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}
+    execution = _FakeExecution([dict(same), dict(same)])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__direct_first_step=False,
+                   hint_pipeline__speculative_prefetch=True, hint_pipeline__speculative_prefetch_failure=True,
+                   hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__recheck_delay_ms=0,
+                   hint_pipeline__pixel_diff_threshold=0.004, logging__runs_dir=str(tmp_path))
+    events = []
+    runner = HintPipelineRunner(cfg, planner=_FakePlanner(plan=plan), executor=executor, safety=_FakeSafety(),
+                                on_event=lambda k, d: events.append((k, d)), runs_dir=str(tmp_path),
+                                predictor_client=predictor, execution_client=execution, capture_fn=fake_capture)
+    result = runner.run("两步")
+    assert result.status == "SUCCESS"
+    assert len(executor.clicks) == 2  # failed hint1 + prefetched failure-branch hint2
+    assert execution.calls[1]["hint"]["target"] == "其他按钮"
+    assert runner.timings["fail_prefetch_hits"] == 1
+    assert runner.timings["predictor_calls"] == 2  # live hint1 + final completion; recovery used failure prefetch
+    assert any(c.get("speculative_failure") for c in predictor.calls)
+    notes = "\n".join(str(d.get("text", "")) for k, d in events if k == "note")
+    assert "失败后使用超前预测 hint" in notes and "命中超前预测 hint（失败分支）" in notes
+
+
 def test_async_clients_predictor_and_execution_are_separate_requests_with_image_only():
     seen = []
 

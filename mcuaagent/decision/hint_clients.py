@@ -30,6 +30,7 @@ from .grid import (
 )
 
 ACTION_ALIASES = {
+    "click": "click",
     "left_click": "click", "mouse_click": "click", "tap": "click",
     "right": "right_click", "right_click": "right_click", "右键": "right_click",
     "double": "double_click", "double_click": "double_click", "doubleclick": "double_click", "双击": "double_click",
@@ -195,7 +196,8 @@ class PredictorAPIClient(_AsyncRoleClient):
 
     async def predict(self, *, task: str, plan_dict: dict, cursor: int, executed: list[dict],
                       image_data_url: Optional[str], previous_failure: Optional[dict] = None,
-                      max_attempts: int = 2, speculative: bool = False) -> dict:
+                      max_attempts: int = 2, speculative: bool = False,
+                      speculative_failure: bool = False) -> dict:
         steps = plan_dict.get("steps") or []
         lines = [
             f"用户任务：{task}",
@@ -232,14 +234,23 @@ class PredictorAPIClient(_AsyncRoleClient):
             "不要因为页面还空白就判定未生效并重复输入；小字看不清时优先看地址栏变化/进度条/窗口标题。"
         )
         if speculative:
-            lines.insert(0, "【超前预测模式】当前截图是上一条 hint 执行前的旧画面，executed 最后一条是“假设它刚刚成功”的虚拟记录。")
-            lines.append(
-                "【超前预测模式规则】\n"
-                "- 不要因为截图还没显示上一步变化就否定 executed 最后一条、不要重复刚完成的动作，也不要给 prev_step_ok=false；\n"
-                "- 请依据任务、计划步骤、当前画面以及刚完成 hint 的 done_when，直接预测“下一步”最关键的一个 hint（如果按计划当前步骤已全部结束，可预测进入完成检查后的下一步；若真的无事可做给 action=wait 或 hint=null）；\n"
-                "- 你的 task_complete/needs_replan 在超前模式下不会被直接采纳，真实执行成功后系统会用最新截图重新判定；\n"
-                "- 尽量让 target 描述在预期新画面上稳定可定位的控件/区域，便于执行 API 在新截图上找到纯坐标。"
-            )
+            if speculative_failure:
+                lines.insert(0, "【超前预测·失败分支模式】当前截图是上一条 hint 执行前的旧画面，executed 最后一条是“假设上一条 hint 最终失败（UNCHANGED/动作失败）”的虚拟记录。")
+                lines.append(
+                    "【超前预测·失败分支规则】\n"
+                    "- 上一条 hint 假设已经失败，不要原样重复同一个动作/同一目标；请根据任务、计划、当前画面给出替代下一步 hint（换目标描述、换控件/快捷键、等待或缩小范围）；\n"
+                    "- 不要因为旧截图而判定 task_complete；task_complete/needs_replan 在超前模式下不会被直接采纳，真实失败后系统会用最新截图再确认；\n"
+                    "- 尽量让 target 描述在预期新画面上稳定可定位的控件/区域，便于矩阵定位在新截图上找到格子。"
+                )
+            else:
+                lines.insert(0, "【超前预测模式】当前截图是上一条 hint 执行前的旧画面，executed 最后一条是“假设它刚刚成功”的虚拟记录。")
+                lines.append(
+                    "【超前预测模式规则】\n"
+                    "- 不要因为截图还没显示上一步变化就否定 executed 最后一条、不要重复刚完成的动作，也不要给 prev_step_ok=false；\n"
+                    "- 请依据任务、计划步骤、当前画面以及刚完成 hint 的 done_when，直接预测“下一步”最关键的一个 hint（如果按计划当前步骤已全部结束，可预测进入完成检查后的下一步；若真的无事可做给 action=wait 或 hint=null）；\n"
+                    "- 你的 task_complete/needs_replan 在超前模式下不会被直接采纳，真实执行成功后系统会用最新截图重新判定；\n"
+                    "- 尽量让 target 描述在预期新画面上稳定可定位的控件/区域，便于执行 API 在新截图上找到坐标。"
+                )
         system = "你是 MCUAAgent 的 Predictor（预测+校验大脑）。你只看目标/计划/已执行记录/当前截图，输出结构化 hint JSON，不给坐标。"
         data = await self._chat_json(system, "\n".join(lines), image_data_url, max_tokens=self.max_tokens)
         return parse_predictor_reply(data, n_steps=len(steps), fallback_cursor=cursor)

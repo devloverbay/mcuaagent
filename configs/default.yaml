@@ -122,6 +122,8 @@ hint_pipeline:
     refine_point: true        # L2 同时可选给放大图内 norm1000 精修点；没给/偏出格子太远则用子格中心
   # 超前预取：收到当前 hint 后立刻在后台并行询问 Predictor “假设当前 hint 成功后的下一步 hint”，
   # 与执行 API/本地动作/等待重叠，隐藏下一次 Predictor 推理等待（完成/重规划判定仍用真实新截图）
+  direct_first_step: true   # 计划生成后直接按计划第 1 步合成 hint 执行，不等首轮 Predictor（Predictor 预取同时并行发出）
+  speculative_prefetch_failure: true  # 超前预测同时发出“假设当前 hint 失败”的替代 hint 分支，失败后无需同步等 Predictor
   speculative_prefetch: true
   prefetch_wait_ms: 2000   # 动作完成后最多再等预取多少毫秒；超时取消并同步问 Predictor（避免慢请求卡住/无法停止）
   max_attempts: 2            # 同一 hint 执行 API 最多尝试次数（每次带 previous_attempts）
