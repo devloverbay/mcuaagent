@@ -213,6 +213,7 @@ class HintPipelineRunner:
         self.open_app_wait_s = float(get("verify.open_app_wait_s", 5.0) or 5.0)
         self.history_for_llm = int(get("runtime.history_for_llm", 4) or 4)
         self.spec_prefetch = bool(get("hint_pipeline.speculative_prefetch", False))
+        self.prefetch_wait_ms = max(0, int(get("hint_pipeline.prefetch_wait_ms", 2000) or 0))
         self.trace: Optional[TraceWriter] = None
         self._last_obs: Optional[Observation] = None
         self._prefetch_task: Optional[asyncio.Task] = None
@@ -949,12 +950,42 @@ class HintPipelineRunner:
                         if same_plan:
                             elapsed_ms = int((time.perf_counter() - float(pf_meta.get("launched_at", time.perf_counter()))) * 1000)
                             was_done = pf_task.done()
-                            try:
-                                pf = await pf_task
-                            except asyncio.CancelledError:
-                                pf = None
-                            except Exception:
-                                pf = None
+                            pf = None
+                            if not was_done:
+                                # Never block indefinitely on a slow/hung prefetch (e.g. one took 17s): wait a
+                                # bounded grace while still honoring user stop, then cancel and ask live Predictor.
+                                limit = max(0.0, self.prefetch_wait_ms / 1000.0)
+                                deadline = time.perf_counter() + limit
+                                if limit > 0:
+                                    self._note(f"  [spec] 超前预测尚在运行，最多再等 {self.prefetch_wait_ms}ms（可响应停止）")
+                                while not pf_task.done() and time.perf_counter() < deadline:
+                                    if self._stop():
+                                        break
+                                    await asyncio.sleep(min(0.03, max(0.0, deadline - time.perf_counter())))
+                            if self._stop():
+                                if not pf_task.done():
+                                    pf_task.cancel()
+                                    try:
+                                        await pf_task
+                                    except (asyncio.CancelledError, Exception):
+                                        pass
+                                return self._finish(result, "ABORTED", detail="用户停止", reason="stopped by user",
+                                                    attribution="ABORTED", hints_used=hints_used)
+                            if pf_task.done():
+                                try:
+                                    pf = pf_task.result()
+                                except asyncio.CancelledError:
+                                    pf = None
+                                except Exception:
+                                    pf = None
+                                pf_timeout = False
+                            else:
+                                pf_timeout = True
+                                pf_task.cancel()
+                                try:
+                                    await pf_task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
                             if pf and pf.get("usable"):
                                 spec_pred = pf.get("pred")
                                 lat = int(pf.get("latency_ms", 0) or 0)
@@ -966,12 +997,15 @@ class HintPipelineRunner:
                                            + ("" if was_done else f"，直接复用等待 {max(0, lat - elapsed_ms)}ms") + "）")
                             else:
                                 self.timings["prefetch_misses"] += 1
-                                pf_pred = (pf or {}).get("pred") if isinstance(pf, dict) else None
-                                if isinstance(pf_pred, dict) and pf_pred.get("task_complete") and not pf_pred.get("needs_replan"):
-                                    spec_complete_candidate = True
-                                    self._note("  [spec] 超前预测指向任务完成；下一步先用真实截图做本地 done_rule 校验（通过则免去最后一次 Predictor 等待）")
+                                if pf_timeout:
+                                    self._note(f"  [spec] 超前预测等待超过 {self.prefetch_wait_ms}ms 仍未完成 → 取消，改用真实截图同步问 Predictor")
                                 else:
-                                    self._note("  [spec] 超前预测未得到可复用的下一步 hint（完成/重规划/无效），改用真实截图同步问 Predictor")
+                                    pf_pred = (pf or {}).get("pred") if isinstance(pf, dict) else None
+                                    if isinstance(pf_pred, dict) and pf_pred.get("task_complete") and not pf_pred.get("needs_replan"):
+                                        spec_complete_candidate = True
+                                        self._note("  [spec] 超前预测指向任务完成；下一步先用真实截图做本地 done_rule 校验（通过则免去最后一次 Predictor 等待）")
+                                    else:
+                                        self._note("  [spec] 超前预测未得到可复用的下一步 hint（完成/重规划/无效），改用真实截图同步问 Predictor")
                         else:
                             if not pf_task.done():
                                 pf_task.cancel()

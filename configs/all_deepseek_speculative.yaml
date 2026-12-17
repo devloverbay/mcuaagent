@@ -65,6 +65,7 @@ hint_pipeline:
   enabled: true
   image_max_side: 1024
   speculative_prefetch: true
+  prefetch_wait_ms: 2000
   max_attempts: 2
   max_hints: 25
   settle_ms: 120

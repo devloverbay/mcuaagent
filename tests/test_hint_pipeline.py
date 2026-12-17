@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
@@ -532,6 +533,59 @@ def test_speculative_completion_can_skip_final_predictor_wait_when_done_rule_pas
     assert result.status == "SUCCESS" and result.done_source == "done_rule_fast"
     assert len(predictor.calls) == 2  # hint live + prefetch; no extra live completion call
     assert runner.timings.get("fast_completion") == 1
+
+
+class _SlowPrefetchPredictor:
+    def __init__(self, live_replies):
+        self.live_replies = list(live_replies)
+        self.calls = []
+        self.cancelled = 0
+
+    async def predict(self, **kw):
+        self.calls.append(kw)
+        if kw.get("speculative"):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+            return {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False,
+                    "prev_step_ok": True, "reason": "slow", "hint": {"action": "wait", "wait_ms": 500}}
+        return self.live_replies.pop(0) if self.live_replies else {"ok": False, "error": "no reply"}
+
+    async def aclose(self):
+        pass
+
+
+def test_slow_prefetch_is_cancelled_after_bounded_wait_not_blocking_task(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((200, 200, 240, 240), fill=(0, 0, 0))
+    plan = Plan(goal="点击", steps=[PlanStep(1, "点击按钮", action_hint="click")], done_rule={})
+    predictor = _SlowPrefetchPredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "点击", "hint": {"action": "click", "target": "按钮", "confidence": 0.9}},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "完成", "hint": None},
+    ])
+    execution = _FakeExecution([{"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+                                 "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}])
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__speculative_prefetch=True,
+                   hint_pipeline__prefetch_wait_ms=50, hint_pipeline__max_attempts=1,
+                   hint_pipeline__max_hints=5, hint_pipeline__settle_ms=0,
+                   hint_pipeline__recheck_delay_ms=0, hint_pipeline__pixel_diff_threshold=0.004,
+                   logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=_FakePlanner(plan=plan), executor=_FakeExecutor(), safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=lambda cfg, phase: _screen_obs(img0 if phase == "initial" else img1, phase=phase))
+    t0 = time.perf_counter()
+    result = runner.run("点击")
+    elapsed = time.perf_counter() - t0
+    assert result.status == "SUCCESS"
+    assert elapsed < 1.5  # did not wait the 10s slow prefetch
+    assert predictor.cancelled == 1
+    assert runner.timings["prefetch_hits"] == 0 and runner.timings["prefetch_misses"] == 1
+    assert runner.timings["predictor_calls"] == 2  # live hint + live completion after prefetch cancelled
 
 
 def test_predictor_prompt_marks_speculative_mode():
