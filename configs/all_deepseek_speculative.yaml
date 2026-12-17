@@ -76,6 +76,17 @@ hint_pipeline:
   recheck_delay_ms: 250
   pixel_diff_threshold: 0.004
   roi_margin_norm: 12
+  coord_prefetch:
+    # 可选一步坐标预取（默认关闭）：成功分支预取到下一步 hint 后，用动作前旧截图后台调用执行 API 定位；
+    # 下一步用新截图做窗口/尺寸/目标 patch 相似度校验通过才复用，否则立即回退同步执行 API。
+    enabled: false
+    success_branch: true
+    min_confidence: 0.60
+    require_same_window: true
+    patch_similarity_threshold: 0.92
+    patch_radius_px: 48
+    patch_margin_px: 16
+    window_bounds_tolerance_pt: 2.0
   predictor:
     reasoning_effort: none
     max_tokens: 900

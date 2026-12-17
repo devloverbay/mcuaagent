@@ -136,6 +136,18 @@ hint_pipeline:
   recheck_delay_ms: 250      # 非导航动作图片对比无变化时的延迟复核等待
   pixel_diff_threshold: 0.004  # ROI 变化像素比例阈值（局部目标区域）
   roi_margin_norm: 12        # 无 bbox 时围绕点击点的 ROI 半径（norm1000）
+  coord_prefetch:
+    # 可选的一步坐标预取：成功分支 Predictor 预取到下一步 hint 后，趁当前动作执行时用动作前旧截图后台调用
+    # 执行 API 做纯坐标定位；下一步开始前必须通过新截图局部 patch 相似度 + 窗口/尺寸校验才复用，否则
+    # 立即回退同步执行 API。默认关闭；只有显式 enabled=true 才会多发出后台执行 API 请求。
+    enabled: false
+    success_branch: true            # 仅成功分支（当前动作 CHANGED）启用坐标预取
+    min_confidence: 0.60            # 预取坐标结果 confidence 低于该值不复用（保守默认）
+    require_same_window: true       # 新旧观测要求同 app bundle / 窗口身份 / 窗口 bounds（2pt 容差）
+    patch_similarity_threshold: 0.92  # 目标点/bbox 周围局部 patch 的 RGB 平均相似度 (1 - mean_abs_diff/255) 下限
+    patch_radius_px: 48             # 无 bbox 时围绕目标点的局部检查 patch 半径（旧截图物理像素）
+    patch_margin_px: 16             # 在目标点/bbox patch 外额外扩展的检查边距（物理像素）
+    window_bounds_tolerance_pt: 2.0 # require_same_window 时窗口 bounds 允许的最大偏移（pt）
   predictor:
     base_url: "${MCUAAGENT_PREDICTOR_BASE_URL:-}"   # 留空=复用 llm.base_url
     api_key: "${MCUAAGENT_PREDICTOR_API_KEY:-}"

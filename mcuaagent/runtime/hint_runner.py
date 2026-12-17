@@ -37,6 +37,10 @@ from ..mac.capture import data_url_from_pil
 from ..models import AXTree, ActionResult, Candidate, Observation, Plan, PlanStep, Rect, TaskResult
 from ..safety.guard import SafetyGuard
 from ..verify.rules import EXPLICIT_CHECK_TYPES, RuleEngine, a_hash_hex, region_diff_ratio
+from .coord_prefetch import (
+    CoordPrefetchConfig, CoordPrefetchState, obs_snapshot, result_summary, screenshot_hash,
+    validate_prefetch_state,
+)
 from .trace import TraceWriter
 
 
@@ -265,6 +269,7 @@ class HintPipelineRunner:
         self.history_for_llm = int(get("runtime.history_for_llm", 4) or 4)
         self.spec_prefetch = bool(get("hint_pipeline.speculative_prefetch", False))
         self.spec_prefetch_failure = bool(get("hint_pipeline.speculative_prefetch_failure", False))
+        self.coord_cfg = CoordPrefetchConfig.from_cfg(cfg)
         self.direct_first_step = bool(get("hint_pipeline.direct_first_step", False))
         self.prefetch_wait_ms = max(0, int(get("hint_pipeline.prefetch_wait_ms", 2000) or 0))
         self.initial_stabilize_ms = max(0, int(get("obs.initial_stabilize_ms", 0) or 0))
@@ -275,6 +280,7 @@ class HintPipelineRunner:
         self._prefetch_meta: Optional[dict] = None
         self._fail_prefetch_task: Optional[asyncio.Task] = None
         self._fail_prefetch_meta: Optional[dict] = None
+        self._coord_prefetch: Optional[CoordPrefetchState] = None
         self.timings = {"plan_ms": 0, "predictor_ms": 0, "execution_ms": 0, "obs_ms": 0, "action_ms": 0,
                         "verify_ms": 0, "settle_ms": 0, "hints": 0, "attempts": 0, "changed": 0, "unchanged": 0,
                         "replans": 0, "predictor_calls": 0, "execution_calls": 0,
@@ -282,6 +288,9 @@ class HintPipelineRunner:
                         "prefetch_hidden_ms": 0,
                         "fail_prefetch_calls": 0, "fail_prefetch_ms": 0, "fail_prefetch_hits": 0,
                         "fail_prefetch_misses": 0, "fail_prefetch_hidden_ms": 0,
+                        "coord_prefetch_calls": 0, "coord_prefetch_hits": 0, "coord_prefetch_misses": 0,
+                        "coord_prefetch_validation_failures": 0, "coord_prefetch_cancelled": 0,
+                        "coord_prefetch_ms": 0,
                         "direct_first_steps": 0}
 
     # ------------------------------------------------------------------ helpers
@@ -339,10 +348,20 @@ class HintPipelineRunner:
                f"(hit={self.timings.get('prefetch_hits', 0)} hidden={self.timings.get('prefetch_hidden_ms', 0)}ms)"
                f" fail_prefetch={self.timings.get('fail_prefetch_ms', 0)}ms×{self.timings.get('fail_prefetch_calls', 0)}"
                f"(hit={self.timings.get('fail_prefetch_hits', 0)} hidden={self.timings.get('fail_prefetch_hidden_ms', 0)}ms)"
+               f" coord_prefetch={self.timings.get('coord_prefetch_ms', 0)}ms×{self.timings.get('coord_prefetch_calls', 0)}"
+               f"(hit={self.timings.get('coord_prefetch_hits', 0)} miss={self.timings.get('coord_prefetch_misses', 0)}"
+               f" vfail={self.timings.get('coord_prefetch_validation_failures', 0)}"
+               f" cancel={self.timings.get('coord_prefetch_cancelled', 0)})"
                f" direct={self.timings.get('direct_first_steps', 0)}"
                f" obs={self.timings['obs_ms']}ms action={self.timings['action_ms']}ms verify={self.timings['verify_ms']}ms"
                f" hints={self.timings['hints']} attempts={self.timings['attempts']}"
                f" CHANGED={self.timings['changed']} UNCHANGED={self.timings['unchanged']} replans={self.timings['replans']}")
+            + (f"\n          coord_prefetch: calls={self.timings.get('coord_prefetch_calls', 0)}"
+               f" hits={self.timings.get('coord_prefetch_hits', 0)}"
+               f" misses={self.timings.get('coord_prefetch_misses', 0)}"
+               f" validation_failures={self.timings.get('coord_prefetch_validation_failures', 0)}"
+               f" cancelled={self.timings.get('coord_prefetch_cancelled', 0)}"
+               f" bg_ms={self.timings.get('coord_prefetch_ms', 0)}")
             + f"\n          trace：{result.trace_dir}"
         ))
         if status in ("FAILED", "PAUSED") and bool(self.cfg.get("reflection.enabled", False)):
@@ -372,11 +391,230 @@ class HintPipelineRunner:
             self._prefetch_task = None
             self._prefetch_meta = None
             await self._cancel_task(task)
+            if self._coord_prefetch is not None:
+                await self._cancel_coord_prefetch("prefetch_cancelled")
         if which in ("all", "failure"):
             task = self._fail_prefetch_task
             self._fail_prefetch_task = None
             self._fail_prefetch_meta = None
             await self._cancel_task(task)
+
+    # ------------------------------------------------------ optional one-step coordinate prefetch
+    def _save_coord_trace(self, state: Optional[CoordPrefetchState], decision: str, reason: str, *,
+                          checks: Optional[dict] = None, patch_similarity: Any = None,
+                          extra: Optional[dict] = None) -> None:
+        if self.trace is None or state is None:
+            return
+        payload: dict[str, Any] = {
+            "step_no": int(state.target_step_no), "parent_step_no": int(state.extra.get("parent_step_no", 0) or 0),
+            "decision": decision, "reason": reason,
+            "action": state.action, "target": state.target, "hint_sig": state.hint_sig, "branch": state.branch,
+            "plan_sig": state.plan_sig, "plan_version": int(state.plan_version),
+            "parent_cursor": int(state.parent_cursor), "target_cursor": int(state.target_cursor),
+            "source_hash": state.source_hash, "source_snapshot": state.source_snapshot,
+            "launched_at": round(float(state.launched_at), 6),
+            "launched_wall_at": round(float(state.launched_wall_at), 6),
+            "finished_at": (round(float(state.finished_at), 6) if state.finished_at is not None else None),
+            "latency_ms": int(state.latency_ms),
+            "task_done": (bool(state.task.done()) if state.task is not None else None),
+            "result": result_summary(state.result), "checks": checks or {},
+            "patch_similarity": patch_similarity, "error": state.error,
+        }
+        if extra:
+            payload.update(extra)
+        state.trace_saved = True
+        try:
+            self.trace.save_json(f"step_{int(state.target_step_no):03d}_coord_prefetch.json", payload)
+        except Exception:
+            pass
+
+    def _launch_coord_prefetch(self, *, plan: Plan, plan_sig: str, plan_version: int, parent_cursor: int,
+                               target_cursor: int, target_step_no: int, hint: dict, action: str,
+                               obs: Observation, image_data_url: str) -> None:
+        """Launch a pure-localization background task for the next hint using the pre-action screenshot.
+
+        Called from inside the Predictor success-branch prefetch task as soon as it returns a usable next hint;
+        only creates a background task (no hashing/network here) so the Predictor prefetch result is available
+        immediately and its completion/statistics are not delayed by coordinate localization.
+        """
+        if not self.coord_cfg.enabled or not self.coord_cfg.success_branch:
+            return
+        if action not in NEED_POINT_ACTIONS or self._execution is None or not callable(getattr(self._execution, "execute", None)):
+            return
+        if getattr(obs, "screenshot", None) is None:
+            return
+        if self._stop():
+            return
+        # Normally the previous slot was consumed/rejected at attempt 1 of the current hint; if an old one is
+        # still present (unexpected stale state), cancel it synchronously before replacing the single slot.
+        old = self._coord_prefetch
+        if old is not None:
+            self._coord_prefetch = None
+            if old.task is not None and not old.task.done():
+                old.task.cancel()
+            self.timings["coord_prefetch_cancelled"] += 1
+            self._save_coord_trace(old, "cancelled", "stale_coord_slot_replaced")
+            self._note("  [coord-prefetch] 旧的坐标预取未消费 → 已取消并替换")
+        hint_for_coord = dict(hint)
+        hint_for_coord["action"] = action
+        now = time.perf_counter()
+        source_hash = str(getattr(obs, "screenshot_phash", "") or "") or screenshot_hash(obs.screenshot)
+        state = CoordPrefetchState(
+            plan_sig=plan_sig, plan_version=int(plan_version), parent_cursor=int(parent_cursor),
+            target_cursor=int(target_cursor), target_step_no=int(target_step_no),
+            hint_sig=_hint_sig(hint), action=action, branch="success",
+            target=str(hint.get("target") or "")[:160],
+            source_snapshot=obs_snapshot(obs), source_hash=source_hash, source_screenshot=obs.screenshot,
+            launched_at=now, launched_wall_at=time.time(), hint=hint_for_coord,
+            image_data_url=image_data_url,
+            extra={"parent_step_no": int(target_step_no) - 1},
+        )
+        self._coord_prefetch = state
+        self.timings["coord_prefetch_calls"] += 1
+        state.task = asyncio.create_task(self._run_coord_prefetch(state),
+                                         name=f"coord-prefetch-step{target_step_no}")
+        self._note(f"  [coord-prefetch] 已发出下一步坐标预取（next_step={target_step_no} action={action} "
+                   f"target={state.target[:50]}；用动作前旧截图后台定位，不阻塞 Predictor prefetch）")
+
+    async def _run_coord_prefetch(self, state: CoordPrefetchState) -> None:
+        """Background pure-localization call: only ExecutionAPIClient.execute; never ActionExecutor/input."""
+        t0 = time.perf_counter()
+        try:
+            if self._stop():
+                state.error = "stopped"
+                state.result = {"ok": False, "status": "failed", "action": state.action,
+                                "error": "stopped", "reason": "stopped"}
+                return
+            try:
+                res = await self._execution.execute(state.hint, state.image_data_url, [],
+                                                    image_pil=state.source_screenshot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+                state.error = err
+                state.result = {"ok": False, "status": "failed", "action": state.action,
+                                "error": err, "reason": err[:200]}
+            else:
+                state.result = res if isinstance(res, dict) else {
+                    "ok": False, "status": "failed", "action": state.action,
+                    "error": "execution result not dict", "reason": "执行 API 坐标预取返回非 JSON 对象"}
+        except asyncio.CancelledError:
+            state.error = state.error or "cancelled"
+            raise
+        finally:
+            ms = int((time.perf_counter() - t0) * 1000)
+            state.latency_ms = ms
+            state.finished_at = time.perf_counter()
+            self.timings["coord_prefetch_ms"] += ms
+
+    async def _cancel_coord_prefetch(self, reason: str, *, count_cancelled: bool = True,
+                                     save_trace: bool = True) -> None:
+        state = self._coord_prefetch
+        if state is None:
+            return
+        self._coord_prefetch = None
+        task = state.task
+        was_pending = task is not None and not task.done()
+        if was_pending:
+            await self._cancel_task(task)
+        if count_cancelled:
+            self.timings["coord_prefetch_cancelled"] += 1
+        state.consumed = True
+        if save_trace and not state.trace_saved:
+            self._save_coord_trace(state, "cancelled", reason)
+        self._note(f"  [coord-prefetch] 已取消/清理（{reason}）")
+
+    def _coord_context_error(self, state: CoordPrefetchState, *, plan: Plan, cursor: int, step_no: int,
+                             hint: dict, action: str) -> str:
+        if state.branch != "success":
+            return "branch_not_success"
+        if state.plan_sig != _plan_signature(plan):
+            return "plan_sig_changed"
+        if int(state.plan_version) != int(getattr(plan, "version", 0) or 0):
+            return "plan_version_changed"
+        if int(state.target_cursor) != int(cursor):
+            return "target_cursor_changed"
+        if int(state.target_step_no) != int(step_no):
+            return "target_step_no_changed"
+        act = normalize_action(action, "")
+        if normalize_action(state.action, "") != act:
+            return f"action_mismatch:{state.action}!={act}"
+        if state.hint_sig != _hint_sig(hint):
+            return "hint_sig_changed"
+        return ""
+
+    async def _reject_coord_prefetch(self, reason: str, *, kind: str = "validation_failure") -> None:
+        """Reject/drop a cached coordinate prefetch before attempt 1 (non-point action / context mismatch)."""
+        state = self._coord_prefetch
+        if state is None:
+            return
+        self._coord_prefetch = None
+        state.consumed = True
+        task = state.task
+        if task is not None and not task.done():
+            await self._cancel_task(task)
+            self.timings["coord_prefetch_cancelled"] += 1
+        self.timings["coord_prefetch_misses"] += 1
+        if kind == "validation_failure":
+            self.timings["coord_prefetch_validation_failures"] += 1
+        self._save_coord_trace(state, "miss", reason, checks={"reason": reason})
+        self._note(f"  [coord-prefetch] 未就绪/校验失败（{reason}） → 回退同步执行 API")
+
+    async def _try_use_coord_prefetch(self, *, hint: dict, action: str, plan: Plan, cursor: int,
+                                      step_no: int, obs: Observation) -> Optional[dict]:
+        """Validate and consume cached coordinates for attempt 1 of a point action.
+
+        Never waits for an unfinished background task: if not done(), cancels it and returns None so the
+        caller immediately falls back to the normal synchronous Execution API call. Returns cached exec_res
+        only on a validated hit; the caller still submits the real action through _perform_hint/SafetyGuard.
+        """
+        state = self._coord_prefetch
+        if state is None:
+            return None
+        self._coord_prefetch = None
+        state.consumed = True
+        out = validate_prefetch_state(
+            state, new_obs=obs, hint=hint, action=action, cursor=cursor, step_no=step_no,
+            plan_sig=_plan_signature(plan), plan_version=int(getattr(plan, "version", 0) or 0),
+            cfg=self.coord_cfg,
+        )
+        if out.get("ok") and out.get("kind") == "hit":
+            self.timings["coord_prefetch_hits"] += 1
+            self._save_coord_trace(
+                state, "hit", "validated", checks=out.get("checks"),
+                patch_similarity=out.get("patch_similarity"),
+                extra={"confidence": out.get("confidence"), "point_norm": out.get("point_norm"),
+                       "bbox_norm": out.get("bbox_norm")},
+            )
+            self._note(
+                f"  [coord-prefetch] 命中：新截图校验通过，复用坐标，跳过本轮同步执行 API"
+                f"（action={action} point={out.get('point_norm')} conf={float(out.get('confidence') or 0):.2f} "
+                f"patch_sim={out.get('patch_similarity')} bg={state.latency_ms}ms）"
+            )
+            return out.get("result")
+        kind = out.get("kind")
+        if kind == "not_ready":
+            task = state.task
+            if task is not None and not task.done():
+                await self._cancel_task(task)
+                self.timings["coord_prefetch_cancelled"] += 1
+            self.timings["coord_prefetch_misses"] += 1
+            self._save_coord_trace(state, "miss", "not_ready:task_not_done", checks=out.get("checks"))
+            self._note("  [coord-prefetch] 未就绪（后台定位尚未完成） → 不等待，立即回退同步执行 API")
+            return None
+        # context mismatch or validation failure: never use stale/unvalidated coordinates
+        task = state.task
+        if kind == "context_mismatch" and task is not None and not task.done():
+            await self._cancel_task(task)
+            self.timings["coord_prefetch_cancelled"] += 1
+        self.timings["coord_prefetch_misses"] += 1
+        self.timings["coord_prefetch_validation_failures"] += 1
+        reason = str(out.get("reason") or "validation_failed")
+        self._save_coord_trace(state, "miss", reason, checks=out.get("checks"),
+                               patch_similarity=out.get("patch_similarity"))
+        self._note(f"  [coord-prefetch] 校验失败（{reason}） → 回退同步执行 API")
+        return None
 
     async def _join_prefetch_task(self, pf_task: asyncio.Task, wait_ms: int):
         """Wait bounded for a prefetch task, polling should_stop. Returns (result, timed_out, stopped, was_done)."""
@@ -520,6 +758,20 @@ class HintPipelineRunner:
                     and isinstance(h, dict) and h.get("action")
                     and 0 <= si < n_steps
                 )
+                # Optional one-step coordinate prefetch: only for the success branch, only after Predictor
+                # already returned a usable non-terminal next hint, and only for coordinate-needing actions.
+                # Creating the background task is cheap/no-await so Predictor prefetch returns immediately.
+                if (usable and mode == "success" and self.coord_cfg.enabled
+                        and self.coord_cfg.success_branch and isinstance(h, dict)):
+                    h_action = normalize_action(h.get("action"), "")
+                    if h_action in NEED_POINT_ACTIONS:
+                        self._launch_coord_prefetch(
+                            plan=plan, plan_sig=plan_sig,
+                            plan_version=int(getattr(plan, "version", 0) or 0),
+                            parent_cursor=int(cursor), target_cursor=int(si),
+                            target_step_no=int(step_no) + 1, hint=h, action=h_action,
+                            obs=obs, image_data_url=img_url,
+                        )
                 return {"pred": resp, "latency_ms": ms, "usable": usable, "mode": mode}
 
             meta = {"plan_sig": plan_sig, "cursor": cursor, "step_no": step_no,
@@ -1036,8 +1288,11 @@ class HintPipelineRunner:
                         self._note("  [done_rule] 快速完成校验未通过，回退到真实截图询问 Predictor")
                 spec_complete_candidate = False
                 if hints_used >= self.max_hints:
-                    # Max hints already executed: the last action may have just completed the task, so give the
-                    # Predictor one final completion check on the freshest real screenshot before TIMEOUT.
+                    # Max hints already executed: no more hints will run, so clean any unused cached coordinate
+                    # prefetch before the final completion check/finish stats.
+                    await self._cancel_coord_prefetch("max_hints_final_check")
+                    # The last action may have just completed the task, so give the Predictor one final
+                    # completion check on the freshest real screenshot before TIMEOUT.
                     final_pred = await self._predict(
                         task=task, plan=plan, cursor=cursor, executed=executed, obs=last_obs,
                         previous_failure=previous_failure, step_no=step_no,
@@ -1125,6 +1380,7 @@ class HintPipelineRunner:
                     if rej:
                         hints_used += 1
                         previous_failure = {"reason": rej[:600], "step_index": cursor, "done_rule": plan.done_rule}
+                        await self._cancel_coord_prefetch("completion_rejected")
                         if self.timings.get("completion_rejects", 0) >= 3:
                             return self._finish(result, "FAILED", detail="完成条件未满足", reason=rej[:240],
                                                 attribution="VERIFY_WRONG", hints_used=hints_used)
@@ -1133,12 +1389,14 @@ class HintPipelineRunner:
                                                 attribution="TIMEOUT", hints_used=hints_used)
                         await asyncio.sleep(0.05)
                         continue
+                    await self._cancel_coord_prefetch("task_complete")
                     return self._finish(result, "SUCCESS", detail="任务完成（Predictor 判定）",
                                         reason=f"task_complete: {str(pred.get('reason') or '')[:160]}",
                                         hints_used=hints_used, done_source="predictor")
                 if pred.get("needs_replan"):
                     self.timings["replans"] += 1
                     why = f"Predictor needs_replan: {pred.get('reason') or prev_note or 'screenshot/plan mismatch'}"
+                    await self._cancel_coord_prefetch("needs_replan")
                     new_plan = await self._replan(plan, task, last_obs, executed, why)
                     if new_plan is None:
                         return self._finish(result, "FAILED", detail="重规划失败", reason=why, attribution="PLAN_WRONG", hints_used=hints_used)
@@ -1173,6 +1431,7 @@ class HintPipelineRunner:
                         # plan steps all executed but Predictor didn't mark task_complete -> ask Planner to repair plan
                         self.timings["replans"] += 1
                         why = f"计划步骤已全部执行（step_index={step_index}/{len(plan.steps)}），但任务尚未完成：{pred.get('reason') or ''}"
+                        await self._cancel_coord_prefetch("replan")
                         new_plan = await self._replan(plan, task, last_obs, executed, why)
                         if new_plan is None:
                             return self._finish(result, "FAILED", detail="计划已执行完但未完成", reason=why, attribution="VERIFY_WRONG", hints_used=hints_used)
@@ -1191,7 +1450,20 @@ class HintPipelineRunner:
                 if self.trace is not None:
                     self.trace.save_json(f"step_{step_no:03d}_hint.json", {"hint": hint, "step_index": cursor,
                                                                           "predictor": pred, "executed_count": len(executed)})
+                # Cached coordinates from the previous step's Predictor prefetch are single-use for this hint:
+                # if the actual action is not coordinate-based or context (plan/cursor/step/hint) already drifted,
+                # reject/cancel before launching the next prefetch or executing anything.
+                if self._coord_prefetch is not None:
+                    st = self._coord_prefetch
+                    if action not in NEED_POINT_ACTIONS:
+                        why = f"action_not_point:{action}"
+                    else:
+                        why = self._coord_context_error(st, plan=plan, cursor=cursor, step_no=step_no,
+                                                        hint=hint, action=action)
+                    if why:
+                        await self._reject_coord_prefetch(why)
                 if action == "wait":
+                    await self._cancel_coord_prefetch("wait_action")
                     try:
                         wait_ms = max(200.0, min(5000.0, float(hint.get("wait_ms", 800) or 800)))
                     except (TypeError, ValueError):
@@ -1255,20 +1527,39 @@ class HintPipelineRunner:
                             self.timings["attempts"] += 1
                             continue
                     elif action in NEED_POINT_ACTIONS:
-                        t_e = time.perf_counter()
-                        try:
-                            exec_res = await self._execution.execute(hint, self._image_url(before_obs), list(hint_attempts),
-                                                                     image_pil=before_obs.screenshot)
-                        except Exception as e:
-                            exec_res = {"ok": False, "status": "failed", "error": f"{type(e).__name__}: {e}", "reason": str(e)[:200]}
-                        self.timings["execution_ms"] += int((time.perf_counter() - t_e) * 1000)
-                        self.timings["execution_calls"] += 1
-                        if self.trace is not None:
-                            self.trace.save_json(f"step_{step_no:03d}_try{attempt}_execution.json", exec_res)
-                        self._note(f"  [执行 API] attempt={attempt} status={exec_res.get('status')} action={exec_res.get('action')} "
-                                   f"point={exec_res.get('point_norm')} bbox={exec_res.get('bbox_norm')} conf={float(exec_res.get('confidence') or 0):.2f} "
-                                   + (f"grid={exec_res.get('grid_chain')}{'(精修)' if exec_res.get('grid_refined') else '(格子中心)'} " if exec_res.get("grid_used") else "")
-                                   + f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:70]}")
+                        exec_res = None
+                        if attempt == 1:
+                            # Only the first attempt may reuse a validated coordinate prefetch; never wait for an
+                            # unfinished background task. The actual action below still goes through _perform_hint
+                            # / ActionExecutor / SafetyGuard exactly like a synchronous Execution API reply.
+                            exec_res = await self._try_use_coord_prefetch(
+                                hint=hint, action=action, plan=plan, cursor=cursor,
+                                step_no=step_no, obs=before_obs)
+                            if exec_res is not None:
+                                if self.trace is not None:
+                                    self.trace.save_json(f"step_{step_no:03d}_try{attempt}_execution.json",
+                                                         {**exec_res, "coord_prefetched": True})
+                                self._note(f"  [coord-prefetch] 复用坐标 action={exec_res.get('action')} "
+                                           f"point={exec_res.get('point_norm')} bbox={exec_res.get('bbox_norm')} "
+                                           f"conf={float(exec_res.get('confidence') or 0):.2f} "
+                                           f"reason={str(exec_res.get('reason') or '')[:60]}")
+                        if exec_res is None:
+                            # Normal synchronous Execution API path. Attempt 2+ always lands here with the full
+                            # previous_attempts list (never reuses stale prefetched coordinates).
+                            t_e = time.perf_counter()
+                            try:
+                                exec_res = await self._execution.execute(hint, self._image_url(before_obs), list(hint_attempts),
+                                                                         image_pil=before_obs.screenshot)
+                            except Exception as e:
+                                exec_res = {"ok": False, "status": "failed", "error": f"{type(e).__name__}: {e}", "reason": str(e)[:200]}
+                            self.timings["execution_ms"] += int((time.perf_counter() - t_e) * 1000)
+                            self.timings["execution_calls"] += 1
+                            if self.trace is not None:
+                                self.trace.save_json(f"step_{step_no:03d}_try{attempt}_execution.json", exec_res)
+                            self._note(f"  [执行 API] attempt={attempt} status={exec_res.get('status')} action={exec_res.get('action')} "
+                                       f"point={exec_res.get('point_norm')} bbox={exec_res.get('bbox_norm')} conf={float(exec_res.get('confidence') or 0):.2f} "
+                                       + (f"grid={exec_res.get('grid_chain')}{'(精修)' if exec_res.get('grid_refined') else '(格子中心)'} " if exec_res.get("grid_used") else "")
+                                       + f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:70]}")
                         if not exec_res.get("ok"):
                             hint_attempts.append({"attempt": attempt, "status": "FAILED", "action": action,
                                                   "verify": {"status": "UNKNOWN"}, "error": str(exec_res.get("reason") or exec_res.get("error") or "")[:160],
@@ -1385,6 +1676,7 @@ class HintPipelineRunner:
                         # A draw's visual outcome must be inspected from the fresh screenshot; a prediction made
                         # from the pre-draw frame is stale and would replay the same drawing hint forever.
                         await self._cancel_task(pf_task)
+                        await self._cancel_coord_prefetch("draw_stale_prefetch")
                         pf_task, pf_meta = None, None
                         self.timings["prefetch_misses"] += 1
                         self._note("  [spec] draw 后画面已变化，丢弃旧截图超前预测，改用真实截图同步问 Predictor")
@@ -1417,6 +1709,7 @@ class HintPipelineRunner:
                                            + ("" if was_done else f"，直接复用等待 {max(0, lat - elapsed_ms)}ms") + "）")
                             else:
                                 self.timings["prefetch_misses"] += 1
+                                await self._cancel_coord_prefetch("success_prefetch_discarded")
                                 if pf_timeout:
                                     self._note(f"  [spec] 超前预测等待超过 {self.prefetch_wait_ms}ms 仍未完成 → 取消，改用真实截图同步问 Predictor")
                                 elif duplicate:
@@ -1428,6 +1721,7 @@ class HintPipelineRunner:
                                     self._note("  [spec] 超前预测未得到可复用的下一步 hint（完成/重规划/无效），改用真实截图同步问 Predictor")
                         else:
                             await self._cancel_task(pf_task)
+                            await self._cancel_coord_prefetch("prefetch_context_changed")
                     step_no += 1
                     continue
                 # failure branch: cancel the success-assumption prefetch, keep failure-assumption prefetch
@@ -1506,6 +1800,14 @@ class HintPipelineRunner:
                 # loop again -> Predictor sees executed (with failure attempts) + latest screenshot
         finally:
             await self._cancel_prefetch()
+            # Persist timings after final cancellation so coord_prefetch_cancelled / ms are up to date even when
+            # a background coordinate prefetch was still active at finish/abort time.
+            if self.trace is not None and result.status:
+                try:
+                    self.trace.save_json("timings.json", {**self.timings, "elapsed_ms": result.elapsed_ms,
+                                                          "status": result.status})
+                except Exception:
+                    pass
             if own_predictor and self._predictor is not None:
                 try:
                     await self._predictor.aclose()
