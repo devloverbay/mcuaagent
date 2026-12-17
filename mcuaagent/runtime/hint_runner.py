@@ -213,6 +213,7 @@ class HintPipelineRunner:
         self.open_app_settle_ms = max(0, int(get("hint_pipeline.open_app_settle_ms", 900) or 0))
         self.recheck_delay_ms = max(0, int(get("hint_pipeline.recheck_delay_ms", 250) or 0))
         self.pixel_diff_threshold = float(get("hint_pipeline.pixel_diff_threshold", 0.004) or 0.004)
+        self.draw_pixel_diff_threshold = float(get("draw.pixel_diff_threshold", 0.002) or 0.002)
         self.roi_margin_norm = float(get("hint_pipeline.roi_margin_norm", 12.0) or 12.0)
         self.analysis_width = int(get("verify.image_analysis_width", 720) or 720)
         self.open_app_wait_s = float(get("verify.open_app_wait_s", 5.0) or 5.0)
@@ -383,6 +384,9 @@ class HintPipelineRunner:
         if act in ("click", "right_click", "double_click"):
             return {"action": act, "target": instr, "context": "按计划第一步直接执行",
                     "confidence": 0.75}
+        if act == "draw":
+            return {"action": "draw", "target": "当前画布/绘图区域", "context": instr,
+                    "text": instr, "confidence": 0.75}
         if act in ("type", "type_and_enter", "type_and_send"):
             text = str(step.text_intent or "").strip()
             if not text:
@@ -572,12 +576,13 @@ class HintPipelineRunner:
         exec_step = copy.copy(step)
         mapped = {"click": "click", "right_click": "right_click", "double_click": "double_click",
                   "type": "click", "type_and_enter": "type_and_enter", "type_and_send": "type_and_send",
-                  "key": "click", "open_app": "open_app", "scroll": "scroll"}
+                  "key": "click", "open_app": "open_app", "scroll": "scroll", "draw": "draw"}
         exec_step.action_hint = mapped.get(action, step.action_hint or "click")
         # SafetyGuard judges neutral point clicks / keys from the subgoal text; include the hint target/context
         # so "点击发送/删除/支付" in the hint cannot bypass safety checks.
         exec_step.instruction = " ".join(x for x in [step.instruction, str(hint.get("target") or ""),
-                                                     str(hint.get("context") or "")] if x)[:240]
+                                                     str(hint.get("context") or ""),
+                                                     str(hint.get("text") or "") if action == "draw" else ""] if x)[:240]
         t0 = time.perf_counter()
 
         async def _run_click(point, bbox, button_action: str) -> ActionResult:
@@ -650,14 +655,39 @@ class HintPipelineRunner:
                                           duration_s=hint.get("duration_s"), speed=hint.get("speed"))
             sub.append(act)
             return act, sub, meta
+        if action == "draw":
+            if not isinstance(exec_res, dict) or not exec_res.get("ok"):
+                why = str((exec_res or {}).get("reason") or (exec_res or {}).get("error") or "绘图规划失败")[:180]
+                return ActionResult(type="draw", result="failed", error=why, latency_ms=1), sub, meta
+            strokes = exec_res.get("strokes") or []
+            canvas = exec_res.get("canvas_norm") or self.cfg.get("draw.default_canvas_norm", [80, 160, 920, 900])
+            try:
+                cx0, cy0, cx1, cy1 = [max(0.0, min(1000.0, float(v))) for v in list(canvas)[:4]]
+                if cx1 < cx0:
+                    cx0, cx1 = cx1, cx0
+                if cy1 < cy0:
+                    cy0, cy1 = cy1, cy0
+                if cx1 - cx0 >= 20 and cy1 - cy0 >= 20:
+                    meta["roi_norm"] = [round(cx0, 1), round(cy0, 1), round(cx1 - cx0, 1), round(cy1 - cy0, 1)]
+            except Exception:
+                pass
+            meta["canvas_norm"] = list(canvas) if isinstance(canvas, (list, tuple)) else canvas
+            act = await asyncio.to_thread(
+                self.executor.draw_strokes, strokes, obs, canvas, step=exec_step, plan=plan,
+                duration_s=step.draw_duration_s, speed=step.draw_speed,
+            )
+            sub.append(act)
+            return act, sub, meta
         return ActionResult(type=action, result="failed", error=f"hint_pipeline 暂不支持动作 {action}（请 replan）", latency_ms=1), sub, meta
 
     def _verify_change(self, before: Observation, after: Observation, *, point_norm, roi_norm, action_type: str,
                        expected_app: str = "") -> dict:
         """Single-step success = screenshot comparison shows change (ROI around target + window/app/title change)."""
         t0 = time.perf_counter()
+        threshold = (min(self.pixel_diff_threshold, self.draw_pixel_diff_threshold)
+                     if action_type == "draw" else self.pixel_diff_threshold)
         out: dict[str, Any] = {"status": "UNCHANGED", "method": "roi_pixel_diff", "ratio": 0.0,
-                               "threshold": self.pixel_diff_threshold, "roi_norm": roi_norm,
+                               "threshold": threshold, "roi_norm": roi_norm,
                                "window_changed": False, "delayed_recheck": False}
         if before is None or after is None or before.screenshot is None or after.screenshot is None:
             out["status"] = "UNKNOWN"; out["reason"] = "缺少前后截图"
@@ -687,7 +717,7 @@ class HintPipelineRunner:
             ratio = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=roi_norm,
                                       margin_norm=self.roi_margin_norm, analysis_width=self.analysis_width)
             out["ratio"] = round(ratio, 5)
-            if ratio > self.pixel_diff_threshold:
+            if ratio > threshold:
                 out["status"] = "CHANGED"
             else:
                 # Fallback: a dialog/menu may open outside the clicked ROI; check the whole frame for a
@@ -695,7 +725,7 @@ class HintPipelineRunner:
                 full = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=None,
                                          margin_norm=0.0, analysis_width=self.analysis_width)
                 out["full_frame_ratio"] = round(full, 5)
-                if full > self.pixel_diff_threshold:
+                if full > threshold:
                     out.update(status="CHANGED", ratio=round(full, 5), reason="full_frame_diff")
         if expected_app and out.get("status") == "CHANGED":
             try:
@@ -985,7 +1015,34 @@ class HintPipelineRunner:
                     # execution API can correct a missed point and Predictor never reasons from a stale frame.
                     before_obs = current_obs
                     exec_res: Optional[dict] = None
-                    if action in NEED_POINT_ACTIONS:
+                    if action == "draw":
+                        t_e = time.perf_counter()
+                        plan_fn = getattr(self._execution, "plan_drawing", None)
+                        if not callable(plan_fn):
+                            exec_res = {"ok": False, "status": "failed", "action": "draw",
+                                        "error": "当前执行客户端不支持 plan_drawing", "reason": "当前执行客户端不支持 plan_drawing"}
+                        else:
+                            try:
+                                exec_res = await plan_fn(hint, self._image_url(before_obs), list(hint_attempts))
+                            except Exception as e:
+                                exec_res = {"ok": False, "status": "failed", "action": "draw",
+                                            "error": f"{type(e).__name__}: {e}", "reason": f"{type(e).__name__}: {e}"[:200]}
+                        self.timings["execution_ms"] += int((time.perf_counter() - t_e) * 1000)
+                        self.timings["execution_calls"] += 1
+                        if self.trace is not None:
+                            self.trace.save_json(f"step_{step_no:03d}_try{attempt}_execution.json", exec_res)
+                        self._note(f"  [执行 API] attempt={attempt} status={exec_res.get('status')} action=draw "
+                                   f"canvas={exec_res.get('canvas_norm')} strokes={exec_res.get('count', len(exec_res.get('strokes') or []))} "
+                                   f"points={exec_res.get('total_points', '')} conf={float(exec_res.get('confidence') or 0):.2f} "
+                                   f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:80]}")
+                        if not exec_res.get("ok"):
+                            hint_attempts.append({"attempt": attempt, "status": "FAILED", "action": "draw",
+                                                  "verify": {"status": "UNKNOWN"},
+                                                  "error": str(exec_res.get("reason") or exec_res.get("error") or "")[:180],
+                                                  "execution_api": {k: exec_res.get(k) for k in ("status", "reason")}})
+                            self.timings["attempts"] += 1
+                            continue
+                    elif action in NEED_POINT_ACTIONS:
                         t_e = time.perf_counter()
                         try:
                             exec_res = await self._execution.execute(hint, self._image_url(before_obs), list(hint_attempts),

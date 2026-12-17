@@ -40,10 +40,11 @@ ACTION_ALIASES = {
     "press": "key", "press_key": "key", "shortcut": "key", "key": "key", "hotkey": "key",
     "open": "open_app", "open_app": "open_app", "launch": "open_app", "app": "open_app",
     "scroll": "scroll", "swipe": "scroll",
+    "draw": "draw", "drawing": "draw", "paint": "draw", "绘图": "draw", "画画": "draw",
     "wait": "wait", "sleep": "wait", "delay": "wait", "等待": "wait", "noop": "wait", "none": "wait",
 }
 ALLOWED_HINT_ACTIONS = {"click", "right_click", "double_click", "type", "type_and_enter", "type_and_send",
-                        "key", "open_app", "scroll", "wait"}
+                        "key", "open_app", "scroll", "wait", "draw"}
 NEED_POINT_ACTIONS = {"click", "right_click", "double_click", "type", "type_and_enter", "type_and_send"}
 _KEY_RE = re.compile(r"^(?:[A-Za-z0-9_+\-`'\[\]\\;,./ ]|tab|return|enter|escape|esc|space|delete|backspace|up|down|left|right|home|end|pageup|pagedown|f(?:[1-9]|1[0-2]))+$", re.I)
 
@@ -216,9 +217,9 @@ class PredictorAPIClient(_AsyncRoleClient):
             "只输出一个合法 JSON 对象，schema：\n"
             '{"step_index":0-based的计划步骤下标（或 len(steps) 表示计划步骤已全部完成）,'
             '"task_complete":false,"needs_replan":false,"prev_step_ok":true,"reason":"简短原因",'
-            '"hint":null 或 {"action":"click|right_click|double_click|type|type_and_enter|type_and_send|key|open_app|scroll|wait",'
+            '"hint":null 或 {"action":"click|right_click|double_click|type|type_and_enter|type_and_send|key|open_app|scroll|wait|draw",'
             '"target":"目标控件的可见文字/位置/外观描述","context":"补充上下文/消歧",'
-            '"done_when":"做完这一步预期看到的界面变化","text":"输入文字（仅type类）","keys":"快捷键（仅key）",'
+            '"done_when":"做完这一步预期看到的界面变化","text":"输入文字（仅type类）或要画的内容（仅draw类）","keys":"快捷键（仅key）",'
             '"dy":0,"dx":0,"wait_ms":500到3000,"confidence":0.0到1.0}}\n'
             "规则：\n"
             "- 你是 Predictor，只输出关键动作提示，绝对不要输出任何像素/坐标数值；\n"
@@ -229,6 +230,9 @@ class PredictorAPIClient(_AsyncRoleClient):
             "- 需要打开/切到某应用时给 action=open_app, target=应用名（不用 hint 坐标）；纯快捷键用 action=key, keys 必须是合法组合键如 cmd+s / cmd+l / return / escape / space / tab / down（不能写「Safari 当前标签页」之类描述）；\n"
             "- 输入文字用 type/type_and_enter/type_and_send，target 描述输入框，text 给最终文字（表格数据用 \\t 分列、\\n 分行，单元格只写纯值）；"
             "type_and_send 仅用于聊天/邮件发送，地址栏/搜索/文件名用 type_and_enter 或 type；\n"
+            "- 如果当前步骤是 [draw] / 用户要求在画布上画画/绘图/画某物：action=\"draw\"，target 描述画布/绘图区域（如「备忘录空白画布中央」），"
+            "text 写要画的具体内容与风格（如「一只简笔画小熊猫」），不要拆成 click/scroll/点击画布，也不要用点击代替绘制；"
+            "如果截图里还没进入绘图模式（未出现底部标记/画笔工具栏），先用 click/key hint 打开标记/绘图工具，下一步再给 draw；draw 不需要坐标/keys；\n"
             "- 点击选项/按钮时 target 必须描述真正可点击的控件本身（例如「题目下方请选择：A 小按钮」），不要把纯展示文字当按钮；\n"
             "- prev_step_ok：结合截图判断 executed 最后一条是否真的生效；若 type_and_enter 后地址栏/窗口标题已变化、出现加载进度条，说明已生效（应给 wait 或下一步），"
             "不要因为页面还空白就判定未生效并重复输入；小字看不清时优先看地址栏变化/进度条/窗口标题。"
@@ -269,7 +273,11 @@ def parse_predictor_reply(data: Any, *, n_steps: int, fallback_cursor: int = 0) 
     if isinstance(raw_hint, dict):
         action = normalize_action(raw_hint.get("action") or raw_hint.get("type") or "click")
         target = str(raw_hint.get("target") or raw_hint.get("target_text") or raw_hint.get("text_target") or "").strip()
-        text = str(raw_hint.get("text") or raw_hint.get("input_text") or "")
+        raw_text = raw_hint.get("text")
+        if action == "draw":
+            raw_text = (raw_hint.get("text") or raw_hint.get("draw") or raw_hint.get("draw_text")
+                        or raw_hint.get("content") or raw_hint.get("subject") or "")
+        text = str(raw_text or raw_hint.get("input_text") or "")
         keys = str(raw_hint.get("keys") or raw_hint.get("key") or raw_hint.get("shortcut") or "").strip()
         hint = {
             "action": action,
@@ -288,6 +296,9 @@ def parse_predictor_reply(data: Any, *, n_steps: int, fallback_cursor: int = 0) 
             hint["target"] = str(raw_hint.get("app_target") or raw_hint.get("app") or "").strip()[:120]
         if action == "wait":
             hint["wait_ms"] = max(200.0, min(5000.0, float(hint.get("wait_ms", data.get("wait_ms", 800)) or 800)))
+        if action == "draw" and not (hint["text"].strip() or hint["target"].strip() or hint["context"].strip()):
+            invalid_hint = "draw hint 缺少要画的内容（text/target/context 至少填一个）"
+            hint = None
         if action == "key":
             if not hint["keys"] and hint["target"]:
                 hint["keys"] = hint["target"].strip()
@@ -478,6 +489,111 @@ class ExecutionAPIClient(_AsyncRoleClient):
             return {"ok": False, "status": "failed", "action": normalize_action(h.get("action"), "click"),
                     "error": f"{type(e).__name__}: {e}", "reason": f"矩阵定位异常: {type(e).__name__}: {e}"[:200],
                     "grid_used": True}
+
+    async def plan_drawing(self, hint: dict, image_data_url: str,
+                           previous_attempts: Optional[list[dict]] = None) -> dict:
+        """Execution API drawing planner: screenshot + draw hint -> real mouse strokes JSON (canvas_norm + strokes).
+
+        The local executor then drags the mouse through those strokes with CGEvent; no control tree/OCR is used.
+        """
+        h = hint or {}
+        get = self.cfg.get if hasattr(self.cfg, "get") else (lambda k, d=None: d)
+        draw_max_tokens = int(get("draw.max_tokens", 3000) or 3000)
+        default_canvas = get("draw.default_canvas_norm", [80, 160, 920, 900])
+        subject = str(h.get("text") or "").strip()
+        target = str(h.get("target") or "").strip()
+        context = str(h.get("context") or "").strip()
+        draw_desc = "；".join(x for x in [subject, context, target] if x) or "在画布上绘制简笔画"
+        lines = [
+            "动作提示 hint（JSON）：" + json.dumps(h, ensure_ascii=False)[:1500],
+            "上一两次尝试记录（若无则为空）：" + json.dumps((previous_attempts or [])[-2:], ensure_ascii=False)[:1200],
+            f"你要为 GUI Agent 生成真实的鼠标拖拽绘制路径，绘制内容/要求：{draw_desc}",
+            "请根据当前截图确定可用的绘图画布区域（避开系统菜单栏、窗口标题栏、工具栏、底部标记工具栏、侧边栏），"
+            "给 canvas_norm=[x0,y0,x1,y1]（整屏 norm1000，x0,y0 左上角，x1,y1 右下角；一般占窗口中部的可用空白画布）。",
+            "在画布坐标系内（0..1000，x 向右、y 向下，左上为 0,0，右下为 1000,1000）用多条笔画绘制目标。",
+            "技巧：\n"
+            "- 圆/椭圆（头、眼睛、耳朵、身体、尾巴）：用 10–18 个点绕一圈，closed=true，smooth=true；\n"
+            "- 曲线/轮廓：8–30 个点，smooth=true；直线/短线：2–4 个点；\n"
+            "- 先画大轮廓再画内部细节；笔画连贯、坐标保持在画布 40..960 内，避免涂满整个画布；不要写文字；\n"
+            "- 画动物（如小熊猫）：圆头 + 两只耳朵 + 眼圈/眼睛 + 鼻子 + 嘴 + 圆身体 + 四肢 + 尾巴，用多条 strokes 表示。",
+            "只输出一个 JSON 对象，不要解释、不要 Markdown：\n"
+            '{"canvas_norm":[x0,y0,x1,y1],"strokes":[{"closed":false,"smooth":true,"points":[[x,y],...]},...],'
+            '"confidence":0.0到1.0,"reason":"简短原因"}',
+        ]
+        system = "你是 MCUAAgent 的绘图执行 API（真实鼠标笔画规划器）。只看 hint + 一张当前截图，输出 JSON strokes，不写代码块。"
+        data = await self._chat_json(system, "\n".join(lines), image_data_url, max_tokens=draw_max_tokens)
+        return parse_drawing_reply(data, hint=h, default_canvas=default_canvas)
+
+
+def parse_drawing_reply(data: Any, *, hint: Optional[dict] = None,
+                        default_canvas: Optional[list] = None) -> dict:
+    """Validate/normalize Execution API drawing response: canvas_norm + strokes points (0..1000 in canvas)."""
+    if not isinstance(data, dict):
+        return {"ok": False, "status": "failed", "action": "draw", "error": "绘图响应不是 JSON 对象",
+                "reason": "绘图响应不是 JSON 对象"}
+    if data.get("ok") is False:
+        return {"ok": False, "status": "failed", "action": "draw",
+                "error": str(data.get("error") or data.get("reason") or "绘图失败")[:200],
+                "reason": str(data.get("error") or data.get("reason") or "绘图失败")[:200]}
+    raw_strokes = data.get("strokes", data.get("paths"))
+    if isinstance(raw_strokes, dict):
+        raw_strokes = [raw_strokes]
+    if not isinstance(raw_strokes, list) or not raw_strokes:
+        return {"ok": False, "status": "failed", "action": "draw", "error": "绘图响应缺少 strokes 数组",
+                "reason": "绘图响应缺少 strokes 数组"}
+    strokes: list[dict] = []
+    for st in raw_strokes[:80]:
+        if isinstance(st, (list, tuple)):
+            st = {"points": st}
+        if not isinstance(st, dict):
+            continue
+        pts = []
+        for p in (st.get("points") or [])[:200]:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                try:
+                    x = max(0.0, min(1000.0, float(p[0])))
+                    y = max(0.0, min(1000.0, float(p[1])))
+                    pts.append([round(x, 1), round(y, 1)])
+                except (TypeError, ValueError):
+                    continue
+        if len(pts) < 2:
+            continue
+        item = {"points": pts, "closed": bool(st.get("closed", False)) and len(pts) >= 3,
+                "smooth": bool(st.get("smooth", True))}
+        if st.get("duration_s") is not None:
+            try:
+                item["duration_s"] = max(0.0, float(st.get("duration_s")))
+            except (TypeError, ValueError):
+                pass
+        strokes.append(item)
+    if not strokes:
+        return {"ok": False, "status": "failed", "action": "draw",
+                "error": "绘图响应中没有有效笔画（每条至少 2 个点）",
+                "reason": "绘图响应中没有有效笔画（每条至少 2 个点）"}
+    default = default_canvas if isinstance(default_canvas, (list, tuple)) and len(default_canvas) == 4 \
+        else [80, 160, 920, 900]
+    raw_canvas = data.get("canvas_norm", data.get("canvas"))
+    sc = None
+    if isinstance(raw_canvas, (list, tuple)) and len(raw_canvas) >= 4:
+        try:
+            vals = [max(0.0, min(1000.0, float(v))) for v in raw_canvas[:4]]
+            x0, y0, x1, y1 = vals
+            if x1 < x0:
+                x0, x1 = x1, x0
+            if y1 < y0:
+                y0, y1 = y1, y0
+            if x1 - x0 >= 20 and y1 - y0 >= 20:
+                sc = [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)]
+        except (TypeError, ValueError):
+            sc = None
+    if sc is None:
+        sc = [float(v) for v in default]
+    return {
+        "ok": True, "status": "action", "action": "draw", "canvas_norm": sc, "strokes": strokes,
+        "count": len(strokes), "total_points": sum(len(s["points"]) for s in strokes),
+        "confidence": _opt01(data.get("confidence"), 0.7),
+        "reason": str(data.get("reason") or "")[:240],
+    }
 
 
 def parse_grid_choice_reply(data: Any, *, hint: Optional[dict] = None, valid_ids: Optional[set[str] | list[str]] = None,

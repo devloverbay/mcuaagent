@@ -12,7 +12,7 @@ from PIL import ImageDraw
 from helpers import make_cfg, make_image, make_obs, make_window
 
 from mcuaagent.decision.hint_clients import (
-    ExecutionAPIClient, PredictorAPIClient, parse_execution_reply, parse_grid_choice_reply,
+    ExecutionAPIClient, PredictorAPIClient, parse_drawing_reply, parse_execution_reply, parse_grid_choice_reply,
     parse_predictor_reply,
 )
 from mcuaagent.models import ActionResult, Plan, PlanStep, Rect
@@ -38,11 +38,64 @@ def test_parse_predictor_reply_hint_without_coords():
     r4 = parse_predictor_reply({"step_index": 1, "hint": {"action": "wait", "target": "等待页面加载", "wait_ms": 50}},
                                n_steps=3)
     assert r4["hint"]["action"] == "wait" and r4["hint"]["wait_ms"] == 200.0
+    # draw action: text carries what to draw; aliases accepted; empty draw content is invalid
+    r4d = parse_predictor_reply({"step_index": 2, "hint": {"action": "draw", "target": "备忘录空白画布",
+                                                           "draw": "一只简笔画小熊猫"}}, n_steps=3)
+    assert r4d["hint"]["action"] == "draw" and r4d["hint"]["text"] == "一只简笔画小熊猫"
+    r4e = parse_predictor_reply({"step_index": 2, "hint": {"action": "draw"}}, n_steps=3)
+    assert r4e["hint"] is None and "draw hint 缺少" in r4e["invalid_hint"]
     # invalid key combo does not become a blind key press; returned as invalid_hint for Predictor feedback
     r5 = parse_predictor_reply({"step_index": 1, "hint": {"action": "key", "keys": "Safari 当前标签页"}}, n_steps=3)
     assert r5["hint"] is None and "不是合法组合键" in r5["invalid_hint"]
     r6 = parse_predictor_reply({"step_index": 1, "hint": {"action": "key", "keys": "cmd+l"}}, n_steps=3)
     assert r6["hint"]["keys"] == "cmd+l" and not r6["invalid_hint"]
+
+
+def test_parse_drawing_reply_normalizes_strokes_canvas_and_rejects_empty():
+    r = parse_drawing_reply({
+        "canvas_norm": [900, 800, 100, 200],  # unordered -> corrected
+        "strokes": [
+            {"closed": True, "smooth": True, "points": [[100, 100], [200, 120], [150, 220]]},
+            {"points": [[1200, -5], [500, 500]]},
+            {"points": [[1, 1]]},  # too few points ignored
+        ],
+        "confidence": 0.8, "reason": "熊猫轮廓",
+    }, default_canvas=[80, 160, 920, 900])
+    assert r["ok"] and r["canvas_norm"] == [100.0, 200.0, 900.0, 800.0]
+    assert len(r["strokes"]) == 2 and r["count"] == 2 and r["total_points"] == 5
+    assert r["strokes"][1]["points"][0] == [1000.0, 0.0]  # clamped
+    bad = parse_drawing_reply({"strokes": []})
+    assert not bad["ok"] and "strokes" in bad["reason"]
+    bad2 = parse_drawing_reply({"strokes": [{"points": [[1, 1]]}]})
+    assert not bad2["ok"] and "有效笔画" in bad2["reason"]
+
+
+def test_execution_client_plan_drawing_calls_execution_api_with_screenshot_and_strokes():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        content = body["messages"][-1]["content"]
+        text = content[0]["text"] if isinstance(content, list) else content
+        has_image = isinstance(content, list) and any(p.get("type") == "image_url" for p in content)
+        seen.append({"text": text, "image": has_image, "max_tokens": body.get("max_tokens"),
+                     "system": body["messages"][0]["content"]})
+        out = {"canvas_norm": [100, 200, 900, 900],
+               "strokes": [{"closed": True, "smooth": True, "points": [[100, 100], [400, 100], [400, 400]]}],
+               "confidence": 0.85, "reason": "ok"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
+
+    cfg = make_cfg(hint_pipeline__execution__base_url="https://e.test/v1", hint_pipeline__execution__model="m",
+                   draw__max_tokens=2500, draw__default_canvas_norm=[80, 160, 920, 900])
+    client = ExecutionAPIClient(cfg, transport=httpx.MockTransport(handler))
+    res = asyncio.run(client.plan_drawing({"action": "draw", "target": "备忘录画布", "text": "一只简笔画小熊猫"},
+                                          "data:image/png;base64,AAA", [{"attempt": 1, "status": "FAILED"}]))
+    asyncio.run(client.aclose())
+    assert res["ok"] and res["action"] == "draw" and res["canvas_norm"] == [100.0, 200.0, 900.0, 900.0]
+    assert res["count"] == 1 and res["total_points"] == 3
+    assert len(seen) == 1 and seen[0]["image"] and "绘图执行 API" in seen[0]["system"]
+    assert "一只简笔画小熊猫" in seen[0]["text"] and "画布" in seen[0]["text"]
+    assert seen[0]["max_tokens"] == 2500
 
 
 def test_parse_execution_reply_action_point_bbox_and_missing_point():
@@ -281,6 +334,47 @@ def test_failure_branch_prefetch_used_instead_of_live_predictor_wait(tmp_path):
     assert "失败后使用超前预测 hint" in notes and "命中超前预测 hint（失败分支）" in notes
 
 
+def test_hint_runner_draw_action_generates_strokes_and_verifies_canvas_pixels(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    # canvas_norm [100,200,900,900] maps to px x50..450, y100..450 in 500x500 image
+    ImageDraw.Draw(img1).line([(100, 150), (250, 300), (400, 350)], fill=(0, 0, 0), width=6)
+    planner = _FakePlanner(plan=Plan(goal="画小熊猫", steps=[
+        PlanStep(1, "在备忘录画布上画一只简笔画小熊猫", action_hint="draw")], done_rule={}))
+    hint = {"action": "draw", "target": "备忘录空白画布中央", "text": "一只简笔画小熊猫", "confidence": 0.9}
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "开始画", "hint": hint},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "已画出笔迹", "hint": None},
+    ])
+    draw_plan = {"ok": True, "status": "action", "action": "draw", "canvas_norm": [100.0, 200.0, 900.0, 900.0],
+                 "strokes": [{"closed": False, "smooth": True, "points": [[100, 100], [500, 500], [900, 800]]}],
+                 "count": 1, "total_points": 3, "confidence": 0.85, "reason": "小熊猫轮廓"}
+    execution = _FakeExecution([], draw_replies=[draw_plan])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__direct_first_step=False,
+                   hint_pipeline__speculative_prefetch=False, hint_pipeline__max_attempts=1,
+                   hint_pipeline__max_hints=5, hint_pipeline__settle_ms=0,
+                   hint_pipeline__recheck_delay_ms=0, hint_pipeline__pixel_diff_threshold=0.004,
+                   draw__pixel_diff_threshold=0.002, logging__runs_dir=str(tmp_path))
+    events = []
+    runner = HintPipelineRunner(cfg, planner=planner, executor=executor, safety=_FakeSafety(),
+                                on_event=lambda k, d: events.append((k, d)), runs_dir=str(tmp_path),
+                                predictor_client=predictor, execution_client=execution,
+                                capture_fn=lambda cfg, phase: _screen_obs(img0 if phase == "initial" else img1, phase=phase))
+    result = runner.run("画小熊猫")
+    assert result.status == "SUCCESS"
+    assert execution.calls == [] and len(execution.draw_calls) == 1  # draw uses plan_drawing, not point execute
+    assert execution.draw_calls[0]["hint"]["action"] == "draw"
+    assert len(executor.draw_calls) == 1 and executor.draw_calls[0]["canvas_norm"] == [100.0, 200.0, 900.0, 900.0]
+    assert len(executor.draw_calls[0]["strokes"]) == 1
+    notes = "\n".join(str(d.get("text", "")) for k, d in events if k == "note")
+    assert "[执行 API]" in notes and "action=draw" in notes and "strokes=1" in notes
+    # ROI is the canvas bbox (norm w/h), not a point
+    assert "roi=[100.0, 200.0, 800.0, 700.0]" in notes
+
+
 def test_async_clients_predictor_and_execution_are_separate_requests_with_image_only():
     seen = []
 
@@ -374,6 +468,11 @@ class _FakeExecutor:
     def scroll(self, dy, obs, dx=0, **kw):
         return ActionResult(type="scroll", result="ok", method="cgEvent", text=f"dy={dy}", latency_ms=1)
 
+    def draw_strokes(self, strokes, obs, canvas_norm=None, *, step=None, plan=None, duration_s=None, speed=None, **kw):
+        self.draw_calls = getattr(self, "draw_calls", []) + [{"strokes": strokes, "canvas_norm": canvas_norm}]
+        return ActionResult(type="draw", result="ok", method="cgEvent",
+                            text=f"strokes={len(strokes or [])},canvas_norm={canvas_norm}", latency_ms=1)
+
 
 class _FakeSafety:
     pass
@@ -396,16 +495,22 @@ class _FakePredictor:
 
 
 class _FakeExecution:
-    def __init__(self, replies):
+    def __init__(self, replies, draw_replies=None):
         self.replies = list(replies)
+        self.draw_replies = list(draw_replies or [])
         self.calls = []
         self.image_pils = []
+        self.draw_calls = []
 
     async def execute(self, hint, image_data_url, previous_attempts=None, *, image_pil=None):
         self.calls.append({"hint": hint, "image": image_data_url, "previous_attempts": previous_attempts})
         self.image_pils.append(image_pil)
         r = self.replies.pop(0) if self.replies else {"ok": False, "status": "failed", "reason": "no reply"}
         return r
+
+    async def plan_drawing(self, hint, image_data_url, previous_attempts=None):
+        self.draw_calls.append({"hint": hint, "image": image_data_url, "previous_attempts": previous_attempts})
+        return self.draw_replies.pop(0) if self.draw_replies else {"ok": False, "status": "failed", "reason": "no draw reply"}
 
     async def aclose(self):
         pass
