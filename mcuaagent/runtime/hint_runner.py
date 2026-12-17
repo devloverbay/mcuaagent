@@ -212,11 +212,16 @@ class HintPipelineRunner:
         self.analysis_width = int(get("verify.image_analysis_width", 720) or 720)
         self.open_app_wait_s = float(get("verify.open_app_wait_s", 5.0) or 5.0)
         self.history_for_llm = int(get("runtime.history_for_llm", 4) or 4)
+        self.spec_prefetch = bool(get("hint_pipeline.speculative_prefetch", False))
         self.trace: Optional[TraceWriter] = None
         self._last_obs: Optional[Observation] = None
+        self._prefetch_task: Optional[asyncio.Task] = None
+        self._prefetch_meta: Optional[dict] = None
         self.timings = {"plan_ms": 0, "predictor_ms": 0, "execution_ms": 0, "obs_ms": 0, "action_ms": 0,
                         "verify_ms": 0, "settle_ms": 0, "hints": 0, "attempts": 0, "changed": 0, "unchanged": 0,
-                        "replans": 0, "predictor_calls": 0, "execution_calls": 0}
+                        "replans": 0, "predictor_calls": 0, "execution_calls": 0,
+                        "prefetch_calls": 0, "prefetch_ms": 0, "prefetch_hits": 0, "prefetch_misses": 0,
+                        "prefetch_hidden_ms": 0}
 
     # ------------------------------------------------------------------ helpers
     def _emit(self, kind: str, **data: Any) -> None:
@@ -269,6 +274,8 @@ class HintPipelineRunner:
             + (f"\n          原因：{reason}" if reason else "")
             + (f"\n          breakdown: plan={self.timings['plan_ms']}ms predictor={self.timings['predictor_ms']}ms"
                f"×{self.timings['predictor_calls']} execution={self.timings['execution_ms']}ms×{self.timings['execution_calls']}"
+               f" prefetch={self.timings.get('prefetch_ms', 0)}ms×{self.timings.get('prefetch_calls', 0)}"
+               f"(hit={self.timings.get('prefetch_hits', 0)} hidden={self.timings.get('prefetch_hidden_ms', 0)}ms)"
                f" obs={self.timings['obs_ms']}ms action={self.timings['action_ms']}ms verify={self.timings['verify_ms']}ms"
                f" hints={self.timings['hints']} attempts={self.timings['attempts']}"
                f" CHANGED={self.timings['changed']} UNCHANGED={self.timings['unchanged']} replans={self.timings['replans']}")
@@ -284,6 +291,84 @@ class HintPipelineRunner:
 
     def _image_url(self, obs: Observation) -> str:
         return data_url_from_pil(obs.screenshot, max_side=self.image_max_side)
+
+    async def _cancel_prefetch(self) -> None:
+        task = self._prefetch_task
+        self._prefetch_task = None
+        self._prefetch_meta = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    def _start_prefetch(self, *, task: str, plan: Plan, cursor: int, executed: list[dict], hint: dict,
+                        obs: Observation, step_no: int) -> None:
+        """Speculatively ask Predictor for the NEXT hint while the current hint is being executed.
+
+        The prefetch assumes the current hint will succeed (synthetic CHANGED record); it runs concurrently
+        with 执行 API + local action + settle + screenshot so its ~1.9s latency is hidden. Its output is only
+        reused when it's a valid non-terminal hint; completion/replan decisions always wait for a live call
+        with the real post-action screenshot. Execution API still grounds coordinates on the fresh screenshot.
+        """
+        if not self.spec_prefetch or self._predictor is None or not hint or hint.get("action") == "wait":
+            return
+        # cancel any previous stale prefetch
+        old = self._prefetch_task
+        self._prefetch_task = None
+        self._prefetch_meta = None
+        if old is not None and not old.done():
+            old.cancel()
+        try:
+            img_url = self._image_url(obs)
+        except Exception:
+            return
+        synthetic = {
+            "step_id": cursor + 1, "instruction": (plan.steps[cursor].instruction if cursor < len(plan.steps) else "")[:120],
+            "hint": hint, "attempts": [], "verify": "CHANGED",
+            "note": "speculative assumption: current hint succeeded (pre-action screenshot)",
+        }
+        executed_spec = list(executed) + [synthetic]
+        plan_dict = plan.to_dict()
+        n_steps = len(plan.steps)
+        predictor = self._predictor
+        started = time.perf_counter()
+        meta = {"plan_sig": _plan_signature(plan), "cursor": cursor, "step_no": step_no,
+                "launched_at": started, "hint_sig": f"{hint.get('action')}|{hint.get('target', '')}|{hint.get('keys', '')}"}
+
+        async def _do() -> dict:
+            t0 = time.perf_counter()
+            try:
+                resp = await predictor.predict(
+                    task=task, plan_dict=plan_dict, cursor=cursor, executed=executed_spec,
+                    image_data_url=img_url, previous_failure=None, max_attempts=self.max_attempts,
+                    speculative=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            ms = int((time.perf_counter() - t0) * 1000)
+            self.timings["prefetch_ms"] += ms
+            self.timings["prefetch_calls"] += 1
+            h = resp.get("hint") if isinstance(resp, dict) else None
+            try:
+                si = int(resp.get("step_index", -1)) if isinstance(resp, dict) else -1
+            except (TypeError, ValueError):
+                si = -1
+            usable = bool(
+                isinstance(resp, dict) and resp.get("ok")
+                and not resp.get("task_complete") and not resp.get("needs_replan")
+                and not resp.get("invalid_hint")
+                and isinstance(h, dict) and h.get("action")
+                and 0 <= si < n_steps
+            )
+            return {"pred": resp, "latency_ms": ms, "usable": usable}
+
+        self._prefetch_task = asyncio.create_task(_do(), name=f"hint-prefetch-step{step_no}")
+        self._prefetch_meta = meta
+        self._note("  [spec] 超前预测已发出（与当前执行 API/本地动作并行，尝试隐藏下一次 Predictor 等待）")
 
     async def _replan(self, plan: Plan, task: str, obs: Observation, executed: list[dict], failure_reason: str) -> Optional[Plan]:
         history = [_hist_entry(r) for r in executed[-self.history_for_llm:]]
@@ -558,8 +643,9 @@ class HintPipelineRunner:
             self.timings["plan_ms"] += int((time.perf_counter() - t_plan) * 1000)
             self.trace.save_json("plan_v0.json", plan.to_dict())
             self._emit("plan", plan=plan, ms=self.timings["plan_ms"])
-            self._note(f"  [hint] 架构：Planner(开始/replan) + Predictor(只出 hint) + 本地异步 Executor 循环 + 执行 API(hint+一张图，纯坐标)；"
-                       f"轻量观测=纯截图+窗口元数据（无 AX 树/OCR/候选）")
+            self._note(f"  [hint] 架构：Planner(开始/replan) + Predictor(只出 hint，支持超前预取) + 本地异步 Executor 循环 + 执行 API(hint+一张图，纯坐标)；"
+                       f"轻量观测=纯截图+窗口元数据（无 AX 树/OCR/候选）"
+                       + ("；超前预取=下一 hint 的 Predictor 询问与当前执行/等待并行" if self.spec_prefetch else ""))
 
             executed: list[dict] = []
             hints_used = 0
@@ -568,6 +654,9 @@ class HintPipelineRunner:
             failure_counts: dict[str, int] = {}
             last_obs = obs
             step_no = 1
+            spec_pred: Optional[dict] = None   # prefetched Predictor reply for the current cursor state
+            spec_saved_ms = 0
+            spec_complete_candidate = False    # prefetch predicted task completion under assumed success
 
             while True:
                 if self._stop():
@@ -575,10 +664,37 @@ class HintPipelineRunner:
                 if hints_used >= self.max_hints:
                     return self._finish(result, "FAILED", detail="超过最大 hint 数", reason=f"hints_used {hints_used} >= max_hints={self.max_hints}",
                                         attribution="TIMEOUT", hints_used=hints_used)
+                if spec_complete_candidate and self.rule_engine is not None and (plan.done_rule or {}):
+                    spec_complete_candidate = False
+                    try:
+                        checks = [c for c in RuleEngine.extract_checks(plan.done_rule or {})
+                                  if str(c.get("type", "")) in EXPLICIT_CHECK_TYPES]
+                    except Exception:
+                        checks = []
+                    if checks:
+                        try:
+                            ok_fast = bool(await asyncio.to_thread(self.rule_engine.rule_done, plan, last_obs))
+                        except Exception:
+                            ok_fast = False
+                        if ok_fast:
+                            self.timings["fast_completion"] = self.timings.get("fast_completion", 0) + 1
+                            self._note("  [done_rule] 真实截图通过本地完成条件校验，且超前预测指向完成 → 跳过最后一次 Predictor 同步等待")
+                            return self._finish(result, "SUCCESS", detail="任务完成（本地 done_rule 校验）",
+                                                reason="done_rule satisfied on post-action screenshot",
+                                                hints_used=hints_used, done_source="done_rule_fast")
+                        self._note("  [done_rule] 快速完成校验未通过，回退到真实截图询问 Predictor")
+                spec_complete_candidate = False
                 # ---- Predictor API (async): sees goal + plan + executed + latest screenshot
-                t_pred = time.perf_counter()
-                pred = await self._predict(task=task, plan=plan, cursor=cursor, executed=executed, obs=last_obs,
-                                           previous_failure=previous_failure, step_no=step_no)
+                if spec_pred is not None:
+                    pred = spec_pred
+                    spec_pred = None
+                    self._note(f"  [spec] 命中超前预测 hint（推断等待已与上一步执行并行隐藏约 {spec_saved_ms}ms）")
+                    if self.trace is not None:
+                        self.trace.save_json(f"step_{step_no:03d}_predictor.json", {**pred, "speculative_consumed": True})
+                else:
+                    t_pred = time.perf_counter()
+                    pred = await self._predict(task=task, plan=plan, cursor=cursor, executed=executed, obs=last_obs,
+                                               previous_failure=previous_failure, step_no=step_no)
                 if not pred.get("ok"):
                     return self._finish(result, "FAILED", detail="Predictor 调用失败", reason=str(pred.get("error") or "unknown")[:240],
                                         attribution="ENV", hints_used=hints_used)
@@ -684,6 +800,11 @@ class HintPipelineRunner:
                     previous_failure = None
                     step_no += 1
                     continue
+
+                # start speculative Predictor call for the NEXT hint before calling 执行 API / local action
+                if self.spec_prefetch:
+                    self._start_prefetch(task=task, plan=plan, cursor=cursor, executed=executed, hint=hint,
+                                         obs=last_obs, step_no=step_no)
 
                 # ---- Executor loop for this hint: async 执行 API calls + local action + pixel-diff verify
                 hint_attempts: list[dict] = []
@@ -817,8 +938,46 @@ class HintPipelineRunner:
                     last_obs = last_after or last_obs
                     cursor = min(cursor, len(plan.steps) - 1)
                     previous_failure = None
+                    # Consume the prefetched next-hint prediction that was running while we executed.
+                    pf_task, pf_meta = self._prefetch_task, self._prefetch_meta
+                    self._prefetch_task = None
+                    self._prefetch_meta = None
+                    if pf_task is not None and pf_meta is not None:
+                        same_plan = (pf_meta.get("plan_sig") == _plan_signature(plan) and
+                                     int(pf_meta.get("cursor", -1)) == int(cursor) and
+                                     int(pf_meta.get("step_no", -1)) == int(step_no))
+                        if same_plan:
+                            elapsed_ms = int((time.perf_counter() - float(pf_meta.get("launched_at", time.perf_counter()))) * 1000)
+                            was_done = pf_task.done()
+                            try:
+                                pf = await pf_task
+                            except asyncio.CancelledError:
+                                pf = None
+                            except Exception:
+                                pf = None
+                            if pf and pf.get("usable"):
+                                spec_pred = pf.get("pred")
+                                lat = int(pf.get("latency_ms", 0) or 0)
+                                # how much of the predictor latency overlapped with execution/action/obs
+                                spec_saved_ms = min(lat, elapsed_ms)
+                                self.timings["prefetch_hits"] += 1
+                                self.timings["prefetch_hidden_ms"] += spec_saved_ms
+                                self._note(f"  [spec] 下一步 hint 已就绪（Predictor {lat}ms，其中 {spec_saved_ms}ms 被并行隐藏"
+                                           + ("" if was_done else f"，直接复用等待 {max(0, lat - elapsed_ms)}ms") + "）")
+                            else:
+                                self.timings["prefetch_misses"] += 1
+                                pf_pred = (pf or {}).get("pred") if isinstance(pf, dict) else None
+                                if isinstance(pf_pred, dict) and pf_pred.get("task_complete") and not pf_pred.get("needs_replan"):
+                                    spec_complete_candidate = True
+                                    self._note("  [spec] 超前预测指向任务完成；下一步先用真实截图做本地 done_rule 校验（通过则免去最后一次 Predictor 等待）")
+                                else:
+                                    self._note("  [spec] 超前预测未得到可复用的下一步 hint（完成/重规划/无效），改用真实截图同步问 Predictor")
+                        else:
+                            if not pf_task.done():
+                                pf_task.cancel()
                     step_no += 1
                     continue
+                await self._cancel_prefetch()
                 # failed after all attempts -> ask Predictor again (new hint), force replan on repeated identical failures
                 hr = {"step_id": cursor + 1, "instruction": step.instruction, "hint": hint,
                       "attempts": hint_attempts, "verify": "UNCHANGED", "note": "image did not change after attempts"}
@@ -839,6 +998,7 @@ class HintPipelineRunner:
                     plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
                 # loop again -> Predictor sees executed (with failure attempts) + latest screenshot
         finally:
+            await self._cancel_prefetch()
             if own_predictor and self._predictor is not None:
                 try:
                     await self._predictor.aclose()

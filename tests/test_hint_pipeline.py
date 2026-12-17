@@ -438,3 +438,122 @@ def test_execution_api_repeating_same_point_after_no_change_is_skipped(tmp_path)
     assert len(execution.calls) == 2  # attempts still ask execution API with previous_attempts
     assert len(executor.clicks) == 1  # duplicate identical click was skipped
     assert runner.timings["attempts"] == 2 and runner.timings["unchanged"] == 2
+
+
+def test_speculative_prefetch_runs_next_predictor_in_parallel_and_hides_wait(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((200, 200, 240, 240), fill=(0, 0, 0))
+    img2 = img1.copy()
+    ImageDraw.Draw(img2).rectangle((260, 260, 300, 300), fill=(0, 0, 0))
+    after_count = {"n": 0}
+
+    def fake_capture(cfg, phase):
+        if phase == "initial":
+            return _screen_obs(img0, phase=phase)
+        after_count["n"] += 1
+        return _screen_obs(img1 if after_count["n"] == 1 else img2, phase=phase)
+
+    plan = Plan(goal="两步任务", steps=[
+        PlanStep(1, "点击第一步", action_hint="click"),
+        PlanStep(2, "点击第二步", action_hint="click"),
+    ], done_rule={})
+    planner = _FakePlanner(plan=plan)
+    hint1 = {"action": "click", "target": "第一步按钮", "confidence": 0.9}
+    hint2 = {"action": "click", "target": "第二步按钮", "confidence": 0.9}
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "第一步", "hint": hint1},
+        # prefetch launched at hint1 -> next Predictor hint (usable, parallel)
+        {"ok": True, "step_index": 1, "task_complete": False, "needs_replan": False, "prev_step_ok": True,
+         "reason": "预取第二步", "hint": hint2},
+        # prefetch launched at hint2 -> returns task_complete: not trusted, must be live-confirmed
+        {"ok": True, "step_index": 2, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "假设完成", "hint": None},
+        # live completion check with real screenshot
+        {"ok": True, "step_index": 2, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "真实截图确认完成", "hint": None},
+    ])
+    same = {"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+            "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}
+    execution = _FakeExecution([dict(same), dict(same)])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__speculative_prefetch=True,
+                   hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__recheck_delay_ms=0,
+                   hint_pipeline__pixel_diff_threshold=0.004, logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=planner, executor=executor, safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=fake_capture)
+    result = runner.run("两步任务")
+    assert result.status == "SUCCESS"
+    calls = predictor.calls
+    assert len(calls) == 4
+    assert calls[1].get("speculative") is True and calls[1]["cursor"] == 0
+    # synthetic record in prefetch assumes current hint succeeded
+    assert calls[1]["executed"][-1]["hint"]["target"] == "第一步按钮"
+    assert calls[1]["executed"][-1]["verify"] == "CHANGED"
+    assert calls[2].get("speculative") is True
+    # live calls are not speculative; final completion check saw real screenshot state (2 executed hints)
+    assert not calls[0].get("speculative") and not calls[3].get("speculative")
+    assert len(calls[3]["executed"]) == 2
+    assert len(executor.clicks) == 2 and len(execution.calls) == 2
+    assert runner.timings["prefetch_calls"] == 2 and runner.timings["prefetch_hits"] == 1
+    assert runner.timings["predictor_calls"] == 2  # hint1 live + final live completion (hint2 came from prefetch)
+    assert runner.timings["prefetch_hidden_ms"] >= 0
+
+
+def test_speculative_completion_can_skip_final_predictor_wait_when_done_rule_passes(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((200, 200, 240, 240), fill=(0, 0, 0))
+    plan = Plan(goal="点击按钮", steps=[PlanStep(1, "点击按钮", action_hint="click")],
+                done_rule={"type": "all", "checks": [{"type": "text_visible", "value": "完成"}]})
+    planner = _FakePlanner(plan=plan)
+    hint = {"action": "click", "target": "按钮", "confidence": 0.9}
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "点击", "hint": hint},
+        # prefetch assumes success and predicts completion (not trusted directly; guards with done_rule)
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "假设完成", "hint": None},
+    ])
+    execution = _FakeExecution([{"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+                                 "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}])
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__speculative_prefetch=True,
+                   hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5,
+                   hint_pipeline__settle_ms=0, hint_pipeline__recheck_delay_ms=0,
+                   hint_pipeline__pixel_diff_threshold=0.004, logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=planner, executor=_FakeExecutor(), safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=lambda cfg, phase: _screen_obs(img0 if phase == "initial" else img1, phase=phase),
+                                rule_engine=_FakeRuleEngine([True]))
+    result = runner.run("点击按钮")
+    assert result.status == "SUCCESS" and result.done_source == "done_rule_fast"
+    assert len(predictor.calls) == 2  # hint live + prefetch; no extra live completion call
+    assert runner.timings.get("fast_completion") == 1
+
+
+def test_predictor_prompt_marks_speculative_mode():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        content = body["messages"][-1]["content"]
+        text = content[0]["text"] if isinstance(content, list) else content
+        seen.append(text)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+            "step_index": 1, "task_complete": False, "needs_replan": False, "prev_step_ok": True,
+            "reason": "预测下一步", "hint": {"action": "click", "target": "保存"},
+        }, ensure_ascii=False)}}]})
+
+    cfg = make_cfg(hint_pipeline__predictor__base_url="https://p.test/v1", hint_pipeline__predictor__model="m")
+    client = PredictorAPIClient(cfg, transport=httpx.MockTransport(handler))
+    res = asyncio.run(client.predict(task="保存文件", plan_dict={"goal": "保存", "steps": [
+        {"action_hint": "type_and_enter", "instruction": "输入内容"},
+        {"action_hint": "click", "instruction": "点击保存"}]}, cursor=0,
+        executed=[{"step_id": 1, "hint": {"action": "type_and_enter", "text": "abc"}, "verify": "CHANGED"}],
+        image_data_url="data:image/png;base64,AAA", speculative=True))
+    asyncio.run(client.aclose())
+    assert res["ok"] and res["hint"]["target"] == "保存"
+    assert "超前预测模式" in seen[0] and "不要因为截图还没显示上一步变化" in seen[0]

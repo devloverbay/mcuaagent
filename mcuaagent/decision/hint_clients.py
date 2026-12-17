@@ -173,7 +173,7 @@ class PredictorAPIClient(_AsyncRoleClient):
 
     async def predict(self, *, task: str, plan_dict: dict, cursor: int, executed: list[dict],
                       image_data_url: Optional[str], previous_failure: Optional[dict] = None,
-                      max_attempts: int = 2) -> dict:
+                      max_attempts: int = 2, speculative: bool = False) -> dict:
         steps = plan_dict.get("steps") or []
         lines = [
             f"用户任务：{task}",
@@ -209,6 +209,15 @@ class PredictorAPIClient(_AsyncRoleClient):
             "- prev_step_ok：结合截图判断 executed 最后一条是否真的生效；若 type_and_enter 后地址栏/窗口标题已变化、出现加载进度条，说明已生效（应给 wait 或下一步），"
             "不要因为页面还空白就判定未生效并重复输入；小字看不清时优先看地址栏变化/进度条/窗口标题。"
         )
+        if speculative:
+            lines.insert(0, "【超前预测模式】当前截图是上一条 hint 执行前的旧画面，executed 最后一条是“假设它刚刚成功”的虚拟记录。")
+            lines.append(
+                "【超前预测模式规则】\n"
+                "- 不要因为截图还没显示上一步变化就否定 executed 最后一条、不要重复刚完成的动作，也不要给 prev_step_ok=false；\n"
+                "- 请依据任务、计划步骤、当前画面以及刚完成 hint 的 done_when，直接预测“下一步”最关键的一个 hint（如果按计划当前步骤已全部结束，可预测进入完成检查后的下一步；若真的无事可做给 action=wait 或 hint=null）；\n"
+                "- 你的 task_complete/needs_replan 在超前模式下不会被直接采纳，真实执行成功后系统会用最新截图重新判定；\n"
+                "- 尽量让 target 描述在预期新画面上稳定可定位的控件/区域，便于执行 API 在新截图上找到纯坐标。"
+            )
         system = "你是 MCUAAgent 的 Predictor（预测+校验大脑）。你只看目标/计划/已执行记录/当前截图，输出结构化 hint JSON，不给坐标。"
         data = await self._chat_json(system, "\n".join(lines), image_data_url, max_tokens=self.max_tokens)
         return parse_predictor_reply(data, n_steps=len(steps), fallback_cursor=cursor)

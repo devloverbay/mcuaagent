@@ -64,6 +64,7 @@ hint_pipeline:
   #   本地 Executor 异步循环；执行 API 只拿 hint + 一张截图做纯坐标定位与点击（不读 AX/OCR/候选）
   enabled: true
   image_max_side: 1024
+  speculative_prefetch: true
   max_attempts: 2
   max_hints: 25
   settle_ms: 120
