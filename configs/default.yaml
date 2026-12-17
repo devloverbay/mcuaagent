@@ -422,6 +422,11 @@ gui:
   display: "${MCUAAGENT_GUI_DISPLAY:-other}"
   # 与受控屏幕在同一块屏时，开始任务（含 Dry-run）前隐藏主窗口并让出焦点
   hide_on_same_display: true
+  # 是否让悬浮 HUD（orb/状态胶囊/AI 气泡/输入胶囊）与主面板出现在系统录屏/截图中：
+  # false（默认）= sharingType=NSWindowSharingNone，录屏/截屏/Agent 自己的整屏观测都看不到 HUD；
+  # true = sharingType=NSWindowSharingReadOnly，系统录屏可录入 HUD。可用 env MCUAAGENT_CAPTURE_HUD=1 临时开启。
+  # 注意：开启后 Agent 的整屏观测截图也会看到 HUD（仅在录屏演示时建议开启）。
+  capture_hud: false
 
 logging:
   runs_dir: "runs"

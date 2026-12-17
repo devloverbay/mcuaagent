@@ -60,6 +60,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         self._ctrl_display_id = 0   # CGDirectDisplayID the agent controls (obs.display)
         self._gui_display_id = 0    # CGDirectDisplayID where the MCUAAgent window lives (gui.display)
         self._hide_on_same = True
+        self._capture_hud = False   # gui.capture_hud: include floating HUD in system screen recordings
         # widgets
         self.task_field = None
         self.start_btn = None
@@ -101,10 +102,12 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             gui = mac_windows.choose_gui_display(disps, self._ctrl_display_id, cfg.get("gui.display", "other"))
             self._gui_display_id = int(gui["id"]) if gui else self._ctrl_display_id
             self._hide_on_same = bool(cfg.get("gui.hide_on_same_display", True))
+            self._capture_hud = bool(cfg.get("gui.capture_hud", False))
         except Exception:
             self._ctrl_display_id = 0
             self._gui_display_id = 0
             self._hide_on_same = True
+            self._capture_hud = False
 
     def finish_launch(self):
         self.resolve_displays()
@@ -118,6 +121,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         )
         self.call_hud = CallHud.alloc().initWithOnSend_(self._call_send)
         self.call_hud.setOnOrbClick_(self._call_orb_clicked)
+        self.call_hud.setCaptureHud_(self._capture_hud)
         try:
             from ..mac import input as mac_input
             mac_input.set_synthetic_click_shield(self._hud_click_shield)
@@ -401,7 +405,8 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         win.setTitle_(f"MCUAAgent v{__version__} · VLX macOS GUI Agent")
         win.setReleasedWhenClosed_(False)
         try:
-            win.setSharingType_(AppKit.NSWindowSharingNone)
+            win.setSharingType_(AppKit.NSWindowSharingReadOnly if self._capture_hud
+                                else AppKit.NSWindowSharingNone)
         except Exception:
             pass
         win.setDelegate_(self)

@@ -132,6 +132,7 @@ _ENV_OVERRIDES: dict[str, tuple[str, type]] = {
     "MCUAAGENT_EXECUTION_BASE_URL": ("hint_pipeline.execution.base_url", str),
     "MCUAAGENT_PREDICTOR_MODEL": ("hint_pipeline.predictor.model", str),
     "MCUAAGENT_PREDICTOR_BASE_URL": ("hint_pipeline.predictor.base_url", str),
+    "MCUAAGENT_CAPTURE_HUD": ("gui.capture_hud", bool),
 }
 
 

@@ -8,7 +8,8 @@ Ported from `~/InnoPt/cncontrol/tools/hud_ui.swift` into pure PyObjC/AppKit draw
 - shimmer sweep while thinking/speaking
 - active status dot
 - hover -> red stop/hang-up state with hint capsule
-- floating borderless non-activating panel (excluded from screen capture via sharingType=None)
+- floating borderless non-activating panel (excluded from screen capture via sharingType=None by default;
+  gui.capture_hud=true / setCaptureHud_(True) switches it to NSWindowSharingReadOnly for screen recording)
 - pill-shaped status bubble with glowing/pulsing state dot
 - modern capsule buttons for the main window
 """
@@ -1281,7 +1282,25 @@ class CallHud(AppKit.NSObject):
         self._timer = None
         self._typing_collapsed = False
         self._click_through = False
+        self._capture_hud = False
         return self
+
+    def setCaptureHud_(self, value):
+        """ObjC selector: make HUD panels shareable for system screen recording (NSWindowSharingReadOnly)
+        instead of being excluded (NSWindowSharingNone). Default stays excluded so agent screenshots and
+        recordings do not include the HUD."""
+        try:
+            flag = bool(value.boolValue()) if hasattr(value, "boolValue") else bool(value)
+        except Exception:
+            flag = bool(value)
+        self._capture_hud = flag
+        sharing = AppKit.NSWindowSharingReadOnly if flag else AppKit.NSWindowSharingNone
+        for p in (self._orb_panel, self._pill_panel, self._bubble_panel, self._typing_panel):
+            if p is not None:
+                try:
+                    p.setSharingType_(sharing)
+                except Exception:
+                    pass
 
     def setClickThrough_(self, value):
         """ObjC selector (called synchronously from worker via performSelectorOnMainThread) to make all HUD
@@ -1347,7 +1366,8 @@ class CallHud(AppKit.NSObject):
         panel.setOpaque_(False)
         panel.setHasShadow_(False)
         panel.setIgnoresMouseEvents_(not interactive)
-        panel.setSharingType_(AppKit.NSWindowSharingNone)
+        panel.setSharingType_(AppKit.NSWindowSharingReadOnly
+                              if getattr(self, "_capture_hud", False) else AppKit.NSWindowSharingNone)
         panel.setMovableByWindowBackground_(False)
         panel.setAcceptsMouseMovedEvents_(bool(interactive))
         return panel
