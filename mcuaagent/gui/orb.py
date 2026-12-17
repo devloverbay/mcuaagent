@@ -1487,6 +1487,8 @@ class CallHud(AppKit.NSObject):
     def _status_text_for_display(self) -> str:
         if self._mode == "waiting":
             return "MCUAAgent 等待指令…"
+        if self._mode == "question":
+            return "MCUAAgent 需要补充信息…"
         if self._mode == "running":
             elapsed = int(max(0.0, time.time() - self._started))
             mm, ss = divmod(elapsed, 60)
@@ -1500,10 +1502,10 @@ class CallHud(AppKit.NSObject):
     @objc.python_method
     def _refresh_text(self):
         if self._pill_view is not None:
-            kind_now = self._kind if self._mode != "waiting" else "idle"
+            kind_now = self._kind if self._mode not in ("waiting", "idle") else "idle"
             self._pill_view.setStringValue_(self._status_text_for_display())
             self._pill_view.setKind_(kind_now)
-            self._pill_view.setActive_(self._mode == "running")
+            self._pill_view.setActive_(self._mode in ("running", "question"))
             if self._pill_glass is not None and kind_now != getattr(self, "_pill_tint_kind", None):
                 self._pill_tint_kind = kind_now
                 rgb = accent_rgb(kind_now)
@@ -1636,6 +1638,47 @@ class CallHud(AppKit.NSObject):
         self._ensure_timer()
 
     @objc.python_method
+    def show_question(self, question: str):
+        """Planner needs clarification: show question in the AI bubble and keep the input focused for the answer."""
+        self._run_main(self._show_question_main, str(question or "请补充更具体的任务信息"))
+
+    @objc.python_method
+    def _show_question_main(self, question: str):
+        self._ensure_panels()
+        self.visible = True
+        self._mode = "question"
+        self._task = ""
+        self._kind = "thinking"
+        self._started = time.time()
+        self._orb_view.setKind_("thinking")
+        self._orb_view.setActive_(True)
+        self._orb_view.setHoverText_("点击关闭")
+        self._pill_view.setKind_("thinking")
+        self._pill_view.setActive_(True)
+        self._bubble_view.setText_(str(question or "请补充更具体的任务信息"))
+        self._typing_collapsed = False
+        self._typing_view.setCollapsed_(False)
+        self._typing_view.setText_("")
+        self._layout()
+        self._bubble_panel.orderFrontRegardless()
+        self._pill_panel.orderFrontRegardless()
+        self._orb_panel.orderFrontRegardless()
+        self._typing_panel.orderFrontRegardless()
+        _activate_app()
+        try:
+            self._typing_panel.makeKeyAndOrderFront_(None)
+            self._typing_view.focusNow()
+            self._typing_panel.makeFirstResponder_(self._typing_view._field)
+        except Exception:
+            pass
+        try:
+            AppHelper.callLater(0.08, self._focus_typing)
+        except Exception:
+            pass
+        self._refresh_text()
+        self._ensure_timer()
+
+    @objc.python_method
     def show_running(self, task: str = "", kind: str = "speaking", bubble: Optional[str] = None):
         self._run_main(self._show_running_main, task, kind, bubble)
 
@@ -1651,7 +1694,7 @@ class CallHud(AppKit.NSObject):
         self._started = time.time()
         if bubble is not None:
             self._bubble_view.setText_(bubble)
-        elif first_show or prev_mode in ("waiting", "idle"):
+        elif first_show or prev_mode in ("waiting", "idle", "question"):
             self._bubble_view.setText_("")
         self._orb_view.setKind_(self._kind)
         self._orb_view.setActive_(True)

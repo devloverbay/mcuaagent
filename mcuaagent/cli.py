@@ -300,6 +300,11 @@ def _run_dry(bundle, args) -> int:
         _print(f"✗ 观测失败: {e}")
         return 2
     plan = bundle.planner.plan(args.task, summarize_obs(obs))
+    if str(getattr(plan, "clarification_question", "") or "").strip():
+        from .runtime.failure_explain import format_clarification
+        _print("  [question] " + format_clarification(plan.clarification_question, plan.clarification_options))
+        _print(f"  输出目录：{out_dir}")
+        return 0
     step = plan.current()
     candidates = bundle.builder.build(obs, step.instruction if step else "")
     marks = render_marks(obs.screenshot, candidates)

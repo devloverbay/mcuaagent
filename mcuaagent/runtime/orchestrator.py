@@ -20,6 +20,7 @@ from ..shortcuts import extract_combo_from_text, shortcut_symbols
 from ..verify.attributor import FailureAttributor
 from ..verify.verifier import Verifier
 from .context import TaskContext
+from .failure_explain import explain_failure, format_clarification
 from .timing import TimingBook
 from .trace import TraceWriter
 
@@ -248,6 +249,14 @@ class Orchestrator:
         result.done_source = done_source
         result.finished_at = time.time()
         result.elapsed_ms = int((result.finished_at - result.started_at) * 1000)
+        if status in ("FAILED", "PAUSED", "ABORTED", "ERROR"):
+            try:
+                result.failure_explanation = explain_failure(
+                    status=status, detail=detail, reason=reason, attribution=attribution,
+                    steps_used=steps_used, context=getattr(self, "_last_failure_context", None),
+                )
+            except Exception:
+                result.failure_explanation = ""
         if not self._prefetch_closed and self.prefetcher is not None:
             self._prefetch_closed = True
             try:
@@ -267,7 +276,7 @@ class Orchestrator:
             self.trace.finish(result)
         self._emit("finish", status=status, reason=reason, attribution=attribution, steps=steps_used,
                    fallback_used=fallback_used, elapsed_ms=result.elapsed_ms, trace_dir=result.trace_dir,
-                   timings=timings_dict)
+                   timings=timings_dict, explanation=result.failure_explanation)
         if status in ("FAILED", "PAUSED") and bool(self.cfg.get("reflection.enabled", False)):
             try:
                 from .reflection import reflect_failure_async
@@ -505,6 +514,15 @@ class Orchestrator:
             emit("note", text=f"  [answer] 无需执行 GUI 动作，直接回答：{direct_answer[:160]}")
             return self._finish(result, "SUCCESS", detail="直接回答（未执行动作）", reason=direct_answer,
                                 steps_used=0, done_source="direct_answer")
+        cq = str(getattr(plan, "clarification_question", "") or "").strip()
+        if cq:
+            opts = list(getattr(plan, "clarification_options", []) or [])
+            msg = format_clarification(cq, opts)
+            result.clarification_question = cq
+            result.clarification_options = opts
+            emit("note", text=f"  [question] 需要向用户补充信息：{msg}")
+            return self._finish(result, "NEEDS_INPUT", detail="需要用户补充信息", reason=msg,
+                                steps_used=0, done_source="clarification_question")
         ctx = TaskContext(task=task, plan=plan)
         pending: Optional[dict] = None  # carried next-step observation/candidates/choice from merged post-action Decide
 
@@ -852,6 +870,14 @@ class Orchestrator:
 
                 self.trace.save_json(prefix + "_action.json", {"primary": action.to_dict(), "actions": [a.to_dict() for a in step_actions]})
                 emit("action", step=ctx.step_no, retry=ctx.retry, action=action, actions=step_actions)
+                self._last_failure_context = {
+                    "last_hint": {"action": getattr(step, "action_hint", "") or action.type,
+                                  "target": getattr(step, "instruction", "") or ""},
+                    "last_action": action.type,
+                    "last_error": action.error or "",
+                    "last_safety": (f"{action.safety_decision}:{action.safety_rule}"
+                                    if action.safety_decision != "allow" else ""),
+                }
 
                 if action.result == "blocked":
                     blocked_reason = f"{action.safety_rule}: {action.error}" if action.safety_rule and action.safety_rule not in (action.error or "") else (action.error or action.safety_rule)
@@ -939,6 +965,11 @@ class Orchestrator:
 
                 label = self.attributor.attribute(action=action, rule_result=verification.rule, verification=verification,
                                                   route_source=route.source)
+                self._last_failure_context["last_verify"] = {
+                    "status": "UNCHANGED" if verification.rule.status == "FAIL" else "UNKNOWN",
+                    "reason": verification.reason or "",
+                    "rule": verification.rule.status,
+                }
                 ctx.retry += 1
                 key_no_retry = bool(candidate is not None and getattr(candidate, "source", "") == "key"
                                     and not self.retry_key_shortcuts)
@@ -982,6 +1013,18 @@ class Orchestrator:
                         self.timings.add("llm_replan", int((time.perf_counter() - t_r) * 1000))
                     if newplan is not None:
                         newplan = self._guard_replan_done_rule(newplan, emit)
+                        cq = str(getattr(newplan, "clarification_question", "") or "").strip()
+                        if cq:
+                            opts = list(getattr(newplan, "clarification_options", []) or [])
+                            msg = format_clarification(cq, opts)
+                            result.clarification_question = cq
+                            result.clarification_options = opts
+                            if prefetch is not None:
+                                prefetch.discard()
+                            emit("note", text=f"  [question] 需要向用户补充信息：{msg}")
+                            return self._finish(result, "NEEDS_INPUT", detail="需要用户补充信息", reason=msg,
+                                                steps_used=ctx.step_no, fallback_used=ctx.fallback_used,
+                                                done_source="clarification_question")
                         ctx.fallback_used += 1
                         ctx.plan = newplan
                         ctx.plan.cursor = 0

@@ -50,6 +50,7 @@ class AgentController:
         self._lock = threading.Lock()
         self._busy = False
         self._current = ""
+        self._pending_clarification: Optional[dict] = None
 
     # ------------------------------------------------------------------ state
     @property
@@ -79,6 +80,15 @@ class AgentController:
     def stop(self) -> None:
         self._stop.set()
         self.log("⏹ 已请求停止：将在当前步骤结束（或当前观测 / 请求超时）后生效，不会继续执行动作。")
+
+    def pending_clarification(self) -> Optional[dict]:
+        """Return the pending clarification context (original task + question + answers) if any."""
+        with self._lock:
+            return dict(self._pending_clarification) if self._pending_clarification else None
+
+    def clear_pending_clarification(self) -> None:
+        with self._lock:
+            self._pending_clarification = None
 
     def _load_cfg(self):
         cfg = load_config(self.config_path)
@@ -119,18 +129,38 @@ class AgentController:
 
     # ------------------------------------------------------------------ tasks
     def run_task(self, task: str, dry_run: bool = False) -> bool:
-        """Start a task in a worker thread. Returns True when the task was actually started."""
-        task = (task or "").strip()
-        if not task:
+        """Start a task in a worker thread. Returns True when the task was actually started.
+
+        If the previous run ended with NEEDS_INPUT (planner asked a clarification question), the next input is
+        appended as the user's clarification answer to the original task instead of starting from scratch.
+        """
+        raw = (task or "").strip()
+        if not raw:
             self.log("⚠ 请先输入任务，例如：打开备忘录")
             return False
+        with self._lock:
+            pending = dict(self._pending_clarification) if self._pending_clarification else None
+        if pending:
+            base_task = str(pending.get("base_task") or raw)
+            answers = list(pending.get("answers") or []) + [raw]
+            effective = base_task + "\n\n用户补充说明（回答澄清问题）：\n" + "\n".join(
+                f"{i}. {a}" for i, a in enumerate(answers) if str(a).strip()
+            )
+            display_task = base_task
+        else:
+            base_task, answers, effective, display_task = raw, [], raw, raw
         if not self._begin("任务" if not dry_run else "dry-run"):
             return False
-        threading.Thread(target=self._task_worker, args=(task, dry_run), daemon=True, name="mcuaagent-task").start()
+        threading.Thread(target=self._task_worker,
+                         args=(effective, dry_run, display_task, base_task, answers),
+                         daemon=True, name="mcuaagent-task").start()
         return True
 
-    def _task_worker(self, task: str, dry_run: bool) -> None:
+    def _task_worker(self, task: str, dry_run: bool, display_task: Optional[str] = None,
+                     base_task: Optional[str] = None, answers: Optional[list] = None) -> None:
         cfg = None
+        display_task = display_task or task
+        answers = list(answers or [])
         try:
             cfg = self._load_cfg()
             mock = bool(cfg.get("decision.mock", False))
@@ -146,18 +176,38 @@ class AgentController:
                 mode = f"2B @ {cfg.get('decision.url')}"
             llm = f"LLM {cfg.get('llm.model')} @ {cfg.get('llm.base_url')}" if llm_ok else "LLM 未配置（启发式单步 plan / 2B 弃权无兜底）"
             self.log(
-                f"\n══════ {'DRY-RUN' if dry_run else '任务'}：{task} ══════\n"
+                f"\n══════ {'DRY-RUN' if dry_run else '任务'}：{display_task} ══════\n"
                 f"  {mode} · {llm} · max_steps={cfg.get('runtime.max_steps')} max_fallback={cfg.get('runtime.max_fallback')} · dry_run={dry_run}"
             )
-            self.on_state("running", {"task": task, "dry_run": dry_run})
+            if answers:
+                self.log(f"  [clarify] 已结合用户补充回答继续原任务：{str(answers[-1])[:120]}")
+            self.on_state("running", {"task": display_task, "effective_task": task, "dry_run": dry_run})
             bundle = build_agent(cfg, on_event=self._on_event, runs_dir=self.runs_dir, should_stop=self._stop.is_set)
             if dry_run:
                 self._dry_run(bundle, task)
             else:
                 result = bundle.orchestrator.run(task)
                 self.last_trace_dir = result.trace_dir or self.last_trace_dir
-                self.on_state(result.status, {"task": task, "result": result.to_dict()})
+                rdict = result.to_dict()
+                if result.status == "NEEDS_INPUT":
+                    q = str(result.clarification_question or result.reason or "").strip()
+                    opts = list(result.clarification_options or [])
+                    with self._lock:
+                        self._pending_clarification = {
+                            "base_task": base_task or display_task or task,
+                            "answers": list(answers),
+                            "question": q,
+                            "options": opts,
+                        }
+                    self.on_state("NEEDS_INPUT", {"task": display_task, "result": rdict,
+                                                  "question": q, "options": opts})
+                else:
+                    with self._lock:
+                        self._pending_clarification = None
+                    self.on_state(result.status, {"task": display_task, "result": rdict})
         except Exception as e:
+            with self._lock:
+                self._pending_clarification = None
             self.log(f"✗ 运行异常：{type(e).__name__}: {e}\n{traceback.format_exc()[-1200:]}")
             self.on_state("ERROR", {"error": str(e)})
         finally:
@@ -170,6 +220,19 @@ class AgentController:
         out_dir.mkdir(parents=True, exist_ok=True)
         obs = bundle.observer.observe("dry_run")
         plan = bundle.planner.plan(task, summarize_obs(obs))
+        cq = str(getattr(plan, "clarification_question", "") or "").strip()
+        if cq:
+            from ..runtime.failure_explain import format_clarification
+            opts = list(getattr(plan, "clarification_options", []) or [])
+            msg = format_clarification(cq, opts)
+            self.log(f"  [question] 需要向用户补充信息：{msg}")
+            with self._lock:
+                self._pending_clarification = {"base_task": task, "answers": [], "question": cq, "options": opts}
+            self.on_state("NEEDS_INPUT", {"task": task, "question": cq, "options": opts,
+                                          "result": {"status": "NEEDS_INPUT", "reason": msg,
+                                                     "clarification_question": cq,
+                                                     "clarification_options": opts}})
+            return
         step = plan.current()
         cands = bundle.builder.build(obs, step.instruction if step else "")
         marks = render_marks(obs.screenshot, cands)

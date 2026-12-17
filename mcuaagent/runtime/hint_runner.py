@@ -43,6 +43,7 @@ from .coord_prefetch import (
     CoordPrefetchConfig, CoordPrefetchState, obs_snapshot, result_summary, screenshot_hash,
     validate_prefetch_state,
 )
+from .failure_explain import explain_failure, format_clarification
 from .trace import TraceWriter
 
 
@@ -307,6 +308,7 @@ class HintPipelineRunner:
         self._fail_prefetch_task: Optional[asyncio.Task] = None
         self._fail_prefetch_meta: Optional[dict] = None
         self._coord_prefetch: Optional[CoordPrefetchState] = None
+        self._last_failure_context: dict = {}
         self.timings = {"plan_ms": 0, "predictor_ms": 0, "execution_ms": 0, "obs_ms": 0, "action_ms": 0,
                         "verify_ms": 0, "settle_ms": 0, "hints": 0, "attempts": 0, "changed": 0, "unchanged": 0,
                         "replans": 0, "predictor_calls": 0, "execution_calls": 0,
@@ -360,6 +362,14 @@ class HintPipelineRunner:
         result.done_source = done_source
         result.finished_at = time.time()
         result.elapsed_ms = int((result.finished_at - result.started_at) * 1000)
+        if status in ("FAILED", "PAUSED", "ABORTED", "ERROR"):
+            try:
+                result.failure_explanation = explain_failure(
+                    status=status, detail=detail, reason=reason, attribution=attribution,
+                    steps_used=hints_used, context=self._last_failure_context,
+                )
+            except Exception:
+                result.failure_explanation = ""
         if self.trace is not None:
             self.trace.save_json("timings.json", {**self.timings, "elapsed_ms": result.elapsed_ms,
                                                   "status": status})
@@ -388,6 +398,7 @@ class HintPipelineRunner:
                f" validation_failures={self.timings.get('coord_prefetch_validation_failures', 0)}"
                f" cancelled={self.timings.get('coord_prefetch_cancelled', 0)}"
                f" bg_ms={self.timings.get('coord_prefetch_ms', 0)}")
+            + (f"\n          解释：{result.failure_explanation}" if result.failure_explanation else "")
             + f"\n          trace：{result.trace_dir}"
         ))
         if status in ("FAILED", "PAUSED") and bool(self.cfg.get("reflection.enabled", False)):
@@ -810,6 +821,16 @@ class HintPipelineRunner:
             self._note("  [spec] 超前预测已发出（成功+失败分支，与当前执行 API/本地动作并行，隐藏成功/失败后的 Predictor 等待）")
         else:
             self._note("  [spec] 超前预测已发出（与当前执行 API/本地动作并行，尝试隐藏下一次 Predictor 等待）")
+
+    def _clarification_finish(self, result: TaskResult, plan: Plan, *, hints_used: int = 0) -> TaskResult:
+        q = str(getattr(plan, "clarification_question", "") or "").strip()
+        opts = list(getattr(plan, "clarification_options", []) or [])
+        result.clarification_question = q
+        result.clarification_options = opts
+        msg = format_clarification(q, opts)
+        self._note(f"  [question] 需要向用户补充信息：{msg}")
+        return self._finish(result, "NEEDS_INPUT", detail="需要用户补充信息", reason=msg,
+                            hints_used=hints_used, done_source="clarification_question")
 
     async def _replan(self, plan: Plan, task: str, obs: Observation, executed: list[dict], failure_reason: str) -> Optional[Plan]:
         history = [_hist_entry(r) for r in executed[-self.history_for_llm:]]
@@ -1264,6 +1285,8 @@ class HintPipelineRunner:
                 self._finish(result, "SUCCESS", detail="直接回答（未执行动作）", reason=direct_answer,
                              hints_used=0, done_source="direct_answer")
                 return result
+            if str(getattr(plan, "clarification_question", "") or "").strip():
+                return self._clarification_finish(result, plan, hints_used=0)
             self._note(f"  [hint] 架构：Planner(开始/replan) + Predictor(只出 hint，支持超前预取) + 本地异步 Executor 循环 + 执行 API(hint+一张图，纯坐标)；"
                        f"轻量观测=纯截图+窗口元数据（无 AX 树/OCR/候选）"
                        + ("；超前预取=下一 hint 的 Predictor 询问与当前执行/等待并行" if self.spec_prefetch else ""))
@@ -1372,6 +1395,10 @@ class HintPipelineRunner:
                     pred = await self._predict(task=task, plan=plan, cursor=cursor, executed=executed, obs=last_obs,
                                                previous_failure=previous_failure, step_no=step_no)
                 if not pred.get("ok"):
+                    self._last_failure_context = {
+                        "last_error": str(pred.get("error") or "Predictor 调用失败"),
+                        "last_hint": self._last_failure_context.get("last_hint") or {},
+                    }
                     return self._finish(result, "FAILED", detail="Predictor 调用失败", reason=str(pred.get("error") or "unknown")[:240],
                                         attribution="ENV", hints_used=hints_used)
                 prev_ok = pred.get("prev_step_ok")
@@ -1426,6 +1453,8 @@ class HintPipelineRunner:
                     new_plan = await self._replan(plan, task, last_obs, executed, why)
                     if new_plan is None:
                         return self._finish(result, "FAILED", detail="重规划失败", reason=why, attribution="PLAN_WRONG", hints_used=hints_used)
+                    if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                        return self._clarification_finish(result, new_plan, hints_used=hints_used)
                     plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
                     continue
                 hint = pred.get("hint")
@@ -1461,6 +1490,8 @@ class HintPipelineRunner:
                         new_plan = await self._replan(plan, task, last_obs, executed, why)
                         if new_plan is None:
                             return self._finish(result, "FAILED", detail="计划已执行完但未完成", reason=why, attribution="VERIFY_WRONG", hints_used=hints_used)
+                        if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                            return self._clarification_finish(result, new_plan, hints_used=hints_used)
                         plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
                         continue
                 cursor = step_index
@@ -1473,6 +1504,7 @@ class HintPipelineRunner:
                 self._note(f"  [hint #{hints_used}] step={cursor + 1}「{step.instruction[:40]}」action={action} "
                            f"target={str(hint.get('target') or '')[:60]} text={str(hint.get('text') or '')[:40]!r} "
                            f"keys={hint.get('keys') or ''} conf={float(hint.get('confidence') or 0):.2f}")
+                self._last_failure_context = {"last_hint": dict(hint), "last_action": action}
                 if self.trace is not None:
                     self.trace.save_json(f"step_{step_no:03d}_hint.json", {"hint": hint, "step_index": cursor,
                                                                           "predictor": pred, "executed_count": len(executed)})
@@ -1560,6 +1592,8 @@ class HintPipelineRunner:
                                    f"points={exec_res.get('total_points', '')} conf={float(exec_res.get('confidence') or 0):.2f} "
                                    f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:80]}")
                         if not exec_res.get("ok"):
+                            self._last_failure_context["last_exec_reason"] = str(
+                                exec_res.get("reason") or exec_res.get("error") or "")[:200]
                             hint_attempts.append({"attempt": attempt, "status": "FAILED", "action": "draw",
                                                   "verify": {"status": "UNKNOWN"},
                                                   "error": str(exec_res.get("reason") or exec_res.get("error") or "")[:180],
@@ -1601,6 +1635,8 @@ class HintPipelineRunner:
                                        + (f"grid={exec_res.get('grid_chain')}{'(精修)' if exec_res.get('grid_refined') else '(格子中心)'} " if exec_res.get("grid_used") else "")
                                        + f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:70]}")
                         if not exec_res.get("ok"):
+                            self._last_failure_context["last_exec_reason"] = str(
+                                exec_res.get("reason") or exec_res.get("error") or "")[:200]
                             hint_attempts.append({"attempt": attempt, "status": "FAILED", "action": action,
                                                   "verify": {"status": "UNKNOWN"}, "error": str(exec_res.get("reason") or exec_res.get("error") or "")[:160],
                                                   "execution_api": {k: exec_res.get(k) for k in ("status", "reason")}})
@@ -1629,6 +1665,14 @@ class HintPipelineRunner:
                     final_act, sub_actions, meta = await self._perform_hint(
                         hint=hint, exec_res=exec_res, obs=before_obs, step=step, plan=plan, action=action)
                     self.timings["action_ms"] += int((time.perf_counter() - t_a) * 1000)
+                    if final_act.result != "ok" or final_act.safety_decision != "allow":
+                        self._last_failure_context["last_error"] = (
+                            final_act.error or final_act.result or ("动作被安全策略拦截" if final_act.safety_decision != "allow" else "")
+                        )
+                        self._last_failure_context["last_safety"] = (
+                            f"{final_act.safety_decision}:{final_act.safety_rule}"
+                            if final_act.safety_decision != "allow" else ""
+                        )
                     self._emit("action", step=step_no, retry=attempt - 1, action=final_act, actions=sub_actions)
                     if self.trace is not None:
                         self.trace.save_json(f"step_{step_no:03d}_try{attempt}_action.json", {
@@ -1655,6 +1699,7 @@ class HintPipelineRunner:
                                                  roi_norm=meta.get("roi_norm"), action_type=final_act.type,
                                                  expected_app=expected_app, draw_path=meta.get("draw_path"))
                     verify["delayed_recheck"] = False
+                    self._last_failure_context["last_verify"] = verify
                     if final_act.result == "ok" and verify.get("status") == "UNCHANGED":
                         # Navigation/page loads can take several seconds on slow networks: poll more than once
                         # until the page/screenshot actually changes instead of a single fixed sleep.
@@ -1799,6 +1844,8 @@ class HintPipelineRunner:
                     new_plan = await self._replan(plan, task, last_obs, executed, why)
                     if new_plan is None:
                         return self._finish(result, "FAILED", detail="执行失败", reason=why, attribution="EXEC_FAIL", hints_used=hints_used)
+                    if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                        return self._clarification_finish(result, new_plan, hints_used=hints_used)
                     plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
                     continue
                 # consume failure-branch prefetch (started with current hint) so recovery doesn't wait for live Predictor

@@ -45,6 +45,12 @@ def format_event(kind: str, d: dict, verbose: bool = False) -> Optional[str]:
             return None
         ms_note = f" · ms={d.get('ms')}" if d.get("ms") is not None else ""
         out = [f"\n  [plan v{plan.version} · {plan.source}{ms_note}] 目标：{plan.goal}"]
+        cq = str(getattr(plan, "clarification_question", "") or "").strip()
+        if cq:
+            out.append(f"      ❓ 需要向用户提问：{cq}")
+            opts = list(getattr(plan, "clarification_options", []) or [])
+            if opts:
+                out.append("      可选：" + " / ".join(str(x) for x in opts))
         for s in plan.steps:
             flags = s.action_hint + (", need_text" if s.need_text else "")
             out.append(f"      {s.id}. [{flags}] {s.instruction}" + (f"  → app={s.app_target}" if s.app_target else ""))
@@ -148,6 +154,8 @@ def format_event(kind: str, d: dict, verbose: bool = False) -> Optional[str]:
         ]
         if d.get("reason"):
             out.append(f"          原因：{d.get('reason')}")
+        if d.get("explanation"):
+            out.append(f"          解释：{d.get('explanation')}")
         tim = d.get("timings")
         if isinstance(tim, dict) and tim.get("breakdown"):
             bt = str(tim.get("breakdown") or "")

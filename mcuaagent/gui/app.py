@@ -237,10 +237,24 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             if msg.lower() == "done_rule satisfied on post-action screenshot":
                 msg = "任务完成（本地 done_rule 校验）"
             return msg[:220]
+        if state == "NEEDS_INPUT":
+            q = str(result.get("clarification_question") or result.get("reason") or info.get("question") or "").strip()
+            opts = result.get("clarification_options") or info.get("options") or []
+            try:
+                from ..runtime.failure_explain import format_clarification
+                return format_clarification(q, opts)[:300]
+            except Exception:
+                return (q or "请补充更具体的任务信息")[:300]
         if state == "FAILED":
+            exp = str(result.get("failure_explanation") or "").strip()
+            if exp:
+                return exp[:280]
             msg = reason or detail or "任务失败"
             return msg[:220]
         if state == "PAUSED":
+            exp = str(result.get("failure_explanation") or "").strip()
+            if exp:
+                return exp[:280]
             return (reason or detail or "任务已暂停")[:220]
         if state == "ABORTED":
             return "已停止当前任务"
@@ -277,6 +291,10 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             text = "● 失败" + (f" · 归因 {result.get('attribution')}" if result.get("attribution") else "") + f" · 步数 {result.get('steps_used', '?')}"
             color = AppKit.NSColor.systemRedColor()
             icon = "xmark.circle"
+        elif state == "NEEDS_INPUT":
+            text = "● 需要补充信息"
+            color = AppKit.NSColor.systemYellowColor()
+            icon = "questionmark.circle"
         elif state == "PAUSED":
             text = "● 已暂停（2B 不可用 / 熔断 / 权限）"
             color = AppKit.NSColor.systemYellowColor()
@@ -301,6 +319,10 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             self._last_bubble_text = ""
             if self._call_mode and self.call_hud is not None and not self._hud_suspended:
                 self.call_hud.show_running(task=str(info.get("task", "") or ""), kind=self._run_kind)
+        elif state == "NEEDS_INPUT":
+            self._last_bubble_text = self._result_bubble_message(state, info, text, result)
+            if self._call_mode and self.call_hud is not None and not self._hud_suspended:
+                self.call_hud.show_question(self._last_bubble_text)
         elif state in ("SUCCESS", "FAILED", "PAUSED", "ABORTED", "ERROR", "DRY_DONE"):
             self._last_bubble_text = self._result_bubble_message(state, info, text, result)
             if self._call_mode and self.call_hud is not None and self.call_hud.isVisible() and not self._hud_suspended:
@@ -316,7 +338,7 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         if self.controller is not None and self.controller.last_trace_dir:
             self.trace_label.setStringValue_(f"trace：{self.controller.last_trace_dir}")
             self.last_trace_btn.setEnabled_(True)
-        if state in ("SUCCESS", "FAILED", "PAUSED", "ABORTED", "ERROR", "DRY_DONE") and self._hidden_by_agent:
+        if state in ("SUCCESS", "FAILED", "PAUSED", "ABORTED", "ERROR", "DRY_DONE", "NEEDS_INPUT") and self._hidden_by_agent:
             # The window was hidden before the run (to keep the desktop unobstructed): bring it back for review.
             self._restore_window_after_run()
 
@@ -706,7 +728,16 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         except Exception:
             prefill = ""
         if self.call_hud is not None:
-            self.call_hud.show_waiting(initial_text=prefill)
+            pending = self.controller.pending_clarification() if self.controller is not None else None
+            if pending and pending.get("question"):
+                try:
+                    from ..runtime.failure_explain import format_clarification
+                    q = format_clarification(pending.get("question"), pending.get("options"))
+                except Exception:
+                    q = str(pending.get("question") or "")
+                self.call_hud.show_question(q)
+            else:
+                self.call_hud.show_waiting(initial_text=prefill)
 
     def _call_send(self, task: str):
         task = str(task or "").strip()
@@ -721,11 +752,13 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             dry = bool(self.dry_checkbox.state()) if self.dry_checkbox is not None else False
         except Exception:
             dry = False
+        pending = self.controller.pending_clarification()
+        display_task = str(pending.get("base_task") or "") if pending else ""
         started = self.controller.run_task(task, dry_run=dry)
         if started and self.call_hud is not None:
             # switch to running HUD immediately; input capsule stays visible (user can collapse manually)
             # but resigns key focus so the agent gets keyboard events back
-            self.call_hud.show_running(task=task, kind="speaking")
+            self.call_hud.show_running(task=display_task or task, kind="speaking")
 
     def _hud_click_shield(self, active: bool):
         """Called by mac_input before/after posting synthetic mouse events: let clicks pass through HUD panels."""
@@ -744,6 +777,8 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         if self.controller is not None and self.controller.busy:
             self.controller.stop()
         else:
+            if self.controller is not None:
+                self.controller.clear_pending_clarification()
             if self.call_hud is not None:
                 self.call_hud.hide()
             self._call_mode = False
@@ -755,6 +790,8 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         if self.controller is not None and self.controller.busy:
             self.call_hud.show_running(task=str(self._last_info.get("task", "") or ""),
                                        kind=self._run_kind or "speaking")
+        elif self._last_state == "NEEDS_INPUT":
+            self.call_hud.show_question(self._last_bubble_text or "请补充更具体的任务信息")
         elif self._last_state in ("SUCCESS", "FAILED", "PAUSED", "ABORTED", "ERROR", "DRY_DONE"):
             self.call_hud.show_done(self._last_state, self._last_status_text, self._last_bubble_text)
         else:

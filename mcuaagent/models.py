@@ -440,6 +440,8 @@ class Plan:
     cursor: int = 0
     source: str = "llm_plan"
     direct_answer: str = ""  # non-empty -> task is pure Q&A/chat, no GUI actions needed
+    clarification_question: str = ""  # non-empty -> planner needs user clarification before acting
+    clarification_options: list[str] = field(default_factory=list)
 
     def current(self) -> Optional[PlanStep]:
         if not self.steps:
@@ -488,11 +490,15 @@ class Plan:
             "cursor": self.cursor,
             "source": self.source,
             "direct_answer": self.direct_answer,
+            "clarification_question": self.clarification_question,
+            "clarification_options": list(self.clarification_options or []),
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> "Plan":
         steps = [PlanStep.from_dict(s, i + 1) for i, s in enumerate(d.get("steps", []))]
+        raw_opts = d.get("clarification_options") or []
+        opts = [str(x).strip() for x in raw_opts if str(x).strip()] if isinstance(raw_opts, list) else []
         return cls(
             goal=str(d.get("goal", "")),
             steps=steps,
@@ -501,6 +507,8 @@ class Plan:
             cursor=int(d.get("cursor", 0)),
             source=str(d.get("source", "llm_plan")),
             direct_answer=str(d.get("direct_answer") or ""),
+            clarification_question=str(d.get("clarification_question") or ""),
+            clarification_options=opts,
         )
 
 
@@ -613,7 +621,7 @@ class RouteResult:
 @dataclass
 class TaskResult:
     task: str
-    status: str = "FAILED"  # SUCCESS | FAILED | PAUSED | ABORTED
+    status: str = "FAILED"  # SUCCESS | FAILED | PAUSED | ABORTED | NEEDS_INPUT
     detail: str = ""
     reason: str = ""
     attribution: str = ""
@@ -624,6 +632,9 @@ class TaskResult:
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     elapsed_ms: int = 0
+    failure_explanation: str = ""  # concise user-facing explanation for FAILED/PAUSED/ABORTED
+    clarification_question: str = ""  # non-empty when status == NEEDS_INPUT
+    clarification_options: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

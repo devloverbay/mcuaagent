@@ -195,6 +195,12 @@ class LLMPlanner:
             "【先判断是否需要操作 GUI】如果用户输入完全不需要任何 Mac 图形界面操作"
             "（例如：打招呼/闲聊、知识问答、解释概念、翻译、写作/改写、算术、给建议、讲笑话等），"
             "不要生成步骤，直接输出：{\"kind\":\"answer\",\"answer\":\"给用户的完整中文回答（自然简洁，不要 Markdown 代码块）\"}。\n"
+            "【再判断是否需要先向用户提问】如果任务含糊或缺少关键信息，直接操作可能做错或无从下手"
+            "（例如只说「帮我整理一下」「处理那个文件」「发给张三」「打开文档」「把它改好」等，但不知道整理什么、"
+            "哪个文件/应用、哪位联系人、要发/写什么内容、目标时间或地点等），且无法从当前屏幕摘要合理推断，"
+            "不要猜测、不要生成步骤，直接输出：{\"kind\":\"question\",\"question\":\"一句简洁的中文澄清问题，一次只问最关键的信息（如有 1-3 个选项可写进问题）\",\"options\":[\"选项1\",\"选项2\"]}。\n"
+            "如果任务目标明确，或按常识/当前屏幕可以安全执行（例如打开备忘录、输入 hello、画一个爱心、保存当前文档），"
+            "不要为了确认而确认、不要提问；只有确实无法确定关键对象或目标时才提问。\n"
             "只有需要操作 GUI（打开/切换应用、点击、输入、滚动、绘图、查看屏幕内容等）时，才按下面规则把任务拆成 1..8 个顺序子目标。"
             "每一步的 instruction 是给一个「每步只能看当前屏幕、从候选控件中选一个」的 GUI 决策模型的指令：\n"
             "1) instruction 必须简短、动作导向、与当时屏幕直接对应（如「点击搜索框」「点击联系人张三」）；每一步只做一件事。\n"
@@ -257,11 +263,33 @@ class LLMPlanner:
         if isinstance(ans, str) and ans.strip():
             return Plan(goal=task[:300], steps=[], done_rule={}, version=version, cursor=0, source=source,
                         direct_answer=ans.strip()[:4000])
-        if str(data.get("kind") or data.get("type") or "").strip().lower() in ("answer", "text", "chat"):
+        kind = str(data.get("kind") or data.get("type") or "").strip().lower()
+        if kind in ("answer", "text", "chat"):
             msg = str(data.get("message") or data.get("content") or "").strip()
             if msg:
                 return Plan(goal=task[:300], steps=[], done_rule={}, version=version, cursor=0, source=source,
                             direct_answer=msg[:4000])
+        raw_q = data.get("question")
+        if raw_q is None:
+            raw_q = data.get("clarification_question", data.get("ask"))
+        asks_clarification = (kind in ("question", "clarify", "clarification", "ask", "ask_user")
+                              or (isinstance(raw_q, str) and raw_q.strip() and not data.get("steps")))
+        if asks_clarification:
+            q = str(raw_q or data.get("message") or data.get("content") or "").strip()
+            if not q:
+                q = "请补充更具体的任务信息（例如目标应用、操作对象或期望结果）。"
+            raw_opts = data.get("options") or data.get("choices") or []
+            opts: list[str] = []
+            if isinstance(raw_opts, list):
+                for x in raw_opts[:6]:
+                    if isinstance(x, dict):
+                        t = str(x.get("label") or x.get("text") or x.get("value") or "").strip()
+                    else:
+                        t = str(x or "").strip()
+                    if t and t not in opts:
+                        opts.append(t[:80])
+            return Plan(goal=task[:300], steps=[], done_rule={}, version=version, cursor=0, source=source,
+                        clarification_question=q[:500], clarification_options=opts)
         raw_steps = data.get("steps")
         steps: list[PlanStep] = []
         if isinstance(raw_steps, list):

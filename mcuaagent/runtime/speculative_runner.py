@@ -32,6 +32,7 @@ from ..obs.summary import summarize_obs
 from ..safety.guard import SafetyGuard
 from ..verify.rules import RuleEngine
 from ..verify.verifier import Verifier
+from .failure_explain import explain_failure, format_clarification
 from .speculation import SpecPrediction, SpeculativeEngine, reconcile_prediction
 from .trace import TraceWriter
 
@@ -160,6 +161,14 @@ class SpeculativeRunner:
         result.done_source = done_source
         result.finished_at = time.time()
         result.elapsed_ms = int((result.finished_at - result.started_at) * 1000)
+        if status in ("FAILED", "PAUSED", "ABORTED", "ERROR"):
+            try:
+                result.failure_explanation = explain_failure(
+                    status=status, detail=detail, reason=reason, attribution=attribution,
+                    steps_used=steps_used, context=getattr(self, "_last_failure_context", None),
+                )
+            except Exception:
+                result.failure_explanation = ""
         if self.trace is not None:
             self.trace.save_json("timings.json", {**self.timings, "elapsed_ms": result.elapsed_ms,
                                                   "spec_stats": self.engine.stats if self.engine else {}})
@@ -168,6 +177,7 @@ class SpeculativeRunner:
             f"\n  [finish] {status} · steps={steps_used} elapsed={result.elapsed_ms}ms"
             + (f" · 归因 {attribution}" if attribution else "")
             + (f"\n          原因：{reason}" if reason else "")
+            + (f"\n          解释：{result.failure_explanation}" if result.failure_explanation else "")
             + (f"\n          breakdown: plan={self.timings['plan_ms']}ms decide={self.timings['decide_ms']}ms "
                f"spec_wait={self.timings['spec_wait_ms']}ms obs={self.timings['obs_ms']}ms "
                f"action={self.timings['action_ms']}ms verify={self.timings['verify_ms']}ms "
@@ -205,6 +215,16 @@ class SpeculativeRunner:
             return bool(self.rule_engine.rule_done(plan, obs))
         except Exception:
             return False
+
+    def _clarification_finish(self, result: TaskResult, plan: Plan, *, steps_used: int = 0) -> TaskResult:
+        q = str(getattr(plan, "clarification_question", "") or "").strip()
+        opts = list(getattr(plan, "clarification_options", []) or [])
+        msg = format_clarification(q, opts)
+        result.clarification_question = q
+        result.clarification_options = opts
+        self._note(f"  [question] 需要向用户补充信息：{msg}")
+        return self._finish(result, "NEEDS_INPUT", detail="需要用户补充信息", reason=msg,
+                            steps_used=steps_used, done_source="clarification_question")
 
     def _replan(self, plan: Plan, task: str, obs: Optional[Observation], history: list[dict], reason: str) -> Optional[Plan]:
         try:
@@ -425,6 +445,8 @@ class SpeculativeRunner:
                 self._note(f"  [answer] 无需执行 GUI 动作，直接回答：{direct_answer[:160]}")
                 return self._finish(result, "SUCCESS", detail="直接回答（未执行动作）", reason=direct_answer,
                                     steps_used=0, done_source="direct_answer")
+            if str(getattr(plan, "clarification_question", "") or "").strip():
+                return self._clarification_finish(result, plan, steps_used=0)
 
             steps_used = 0
             cursor = 0
@@ -492,6 +514,8 @@ class SpeculativeRunner:
                             if new_plan is None:
                                 return self._finish(result, "FAILED", detail="绘图规划失败", reason=why, attribution="PLAN_WRONG",
                                                     steps_used=steps_used)
+                            if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                                return self._clarification_finish(result, new_plan, steps_used=steps_used)
                             plan, retry, next_obs, force_restart = new_plan, 0, None, True
                         else:
                             next_obs = None
@@ -521,6 +545,8 @@ class SpeculativeRunner:
                             if new_plan is None:
                                 return self._finish(result, "FAILED", detail="绘图校验未通过", reason=verification.reason,
                                                     attribution="EXEC_FAIL", steps_used=steps_used)
+                            if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                                return self._clarification_finish(result, new_plan, steps_used=steps_used)
                             plan, retry, next_obs, force_restart = new_plan, 0, None, True
                         else:
                             next_obs = None
@@ -572,6 +598,8 @@ class SpeculativeRunner:
                             if new_plan is None:
                                 return self._finish(result, "FAILED", detail="滚动校验未通过", reason=verification.reason,
                                                     attribution="EXEC_FAIL", steps_used=steps_used)
+                            if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                                return self._clarification_finish(result, new_plan, steps_used=steps_used)
                             plan, retry, next_obs, force_restart = new_plan, 0, None, True
                         else:
                             next_obs = None
@@ -637,6 +665,8 @@ class SpeculativeRunner:
                             if new_plan is None:
                                 return self._finish(result, "FAILED", detail="打开应用失败", reason=verification.reason,
                                                     attribution="EXEC_FAIL", steps_used=steps_used)
+                            if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                                return self._clarification_finish(result, new_plan, steps_used=steps_used)
                             plan, retry, next_obs, force_restart, force_sync_step = new_plan, 0, None, True, True
                         else:
                             next_obs = None
@@ -704,6 +734,8 @@ class SpeculativeRunner:
                     new_plan = self._replan(plan, task, obs, history, why)
                     if new_plan is None:
                         return self._finish(result, "FAILED", detail="决策失败", reason=why, attribution="DECISION_WRONG", steps_used=steps_used)
+                    if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                        return self._clarification_finish(result, new_plan, steps_used=steps_used)
                     plan, retry, next_obs, force_restart, force_sync_step = new_plan, 0, None, True, True
                     continue
                 route = type("R", (), {"kind": "choice", "source": source, "choice": cand.id, "decision": dec,
@@ -821,6 +853,8 @@ class SpeculativeRunner:
                         attribution = "VERIFY_WRONG" if verification.rule.status == "FAIL" else "EXEC_FAIL"
                         return self._finish(result, "FAILED", detail="子目标校验未通过", reason=verification.reason,
                                             attribution=attribution, steps_used=steps_used)
+                    if str(getattr(new_plan, "clarification_question", "") or "").strip():
+                        return self._clarification_finish(result, new_plan, steps_used=steps_used)
                     plan, retry, next_obs, force_restart, force_sync_step = new_plan, 0, None, True, True
                 else:
                     next_obs = None
