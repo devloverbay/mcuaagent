@@ -171,9 +171,14 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
 
 ## 4.6 GUI / call-animation HUD（cncontrol 风格，`mcuaagent/gui/orb.py` + `app.py`）
 
-- 主窗口已重做为暗色 HUD：`NSVisualEffectView(HUDWindow)` + 蓝紫氛围光；顶部 `OrbHUDView`（140×100）完整移植 cncontrol 通话 orb 动画：呼吸缩放、径向 accent glow、两圈扩张 pulse rings、两条反向旋转 angular-gradient 轨道弧、玻璃圆盘、thinking/speaking 时 shimmer 扫光、高光椭圆、active 状态点、hover 红色停止态 + “点击停止”胶囊；点击运行中的 orb 等价停止任务（`onStop`）。
-- 任务输入为自绘胶囊卡片 + `HudButton` 胶囊按钮（开始蓝紫渐变 / 停止红色 / 次要半透明）；日志卡与预览卡圆角暗玻璃，颜色亮色文字；Dry-run 用 NSSwitch。
-- 运行中额外显示顶部居中悬浮 HUD（`FloatingHud`：orb 140×100 + 状态胶囊 560×38，非激活 borderless `NSPanel`, `NSStatusWindowLevel`, `sharingType=NSWindowSharingNone` 因此不会被 `screencapture`/模型观测截进去；`ignoresMouseEvents=False` 可点击 orb 停止）。`ui_append_log` 按日志阶段切换 orb kind：`[predictor]/[plan]/[spec]/[obs]`→thinking（琥珀），`[执行 API]/[action]/[text]/[wait]/[draw]`→speaking（蓝）。单屏运行主窗口隐藏时悬浮 orb 可见；多屏时放到 `gui.display` 所在屏。
+- **主面板保持原样**，默认不显示：应用启动只驻留菜单栏（NSStatusItem）；主面板只在菜单栏菜单「显示面板」时 `show_main_window` 弹出；主窗口 `sharingType=NSWindowSharingNone` 避免被 screencapture 捕获。
+- **菜单栏「开始任务」→ cncontrol 通话时同款布局/动画**（`CallHud`，独立浮窗，不弹主面板）：
+  - 顶部居中 orb（140×100）完整移植 `cncontrol/tools/hud_ui.swift` 的 `OrbHudView`：呼吸缩放、径向 accent glow、两圈扩张 pulse rings、两条反向旋转 angular-gradient 轨道弧、玻璃圆盘、thinking/speaking shimmer 扫光、高光椭圆、active 点、hover 红球 + “点击停止/点击关闭”胶囊（运行中点击 orb = 停止任务；空闲/完成点击 = 关闭 HUD）。
+  - orb 下方 status pill（560×38 胶囊，`StatusPillView`，蓝/绿/琥珀/红状态点 + 运行计时 + task，cncontrol 同款深色毛玻璃）。
+  - pill 下方 speech bubble（`SpeechBubbleView`，白色圆角气泡+小尾巴，浅色文字显示输入提示 / 实时日志精简行 / 完成结果，随文本动态宽高）。
+  - 等待输入时底部居中显示输入胶囊（`CallTypingView` 560×64，暗玻璃胶囊 + NSTextField 占位“输入任务，回车发送…” + 右下蓝紫圆形 ↑ 发送按钮），回车/点 ↑ 把任务交给 `_call_send` 启动任务并隐藏输入胶囊；无任务时保持 orb+pill+bubble 等待/结果界面。
+  - 任务运行 `ui_apply_state("running")` 更新 orb/pill（thinking 琥珀 ↔ speaking 蓝按日志切换）、隐藏输入框并 `NSApp.deactivate()` 把焦点还给受控应用；完成后保留 orb（绿/红/灰）+ pill 结果 + bubble 结果，点击 orb 关闭。滚动日志 `ui_append_log` 跳过 `[obs]/[verify]/[spec]` 等噪声更新 bubble。
+  - 「显示面板」打开旧主面板时暂时隐藏 CallHud（`_hud_suspended`），关闭面板后按当前状态恢复 running/done/waiting HUD。
 - PyObjC 注意：`NSView`/`NSObject` 子类里纯 Python 辅助方法需 `@objc.python_method`（尤其含 keyword-only 参数或 Python 回调）；classmethod 工厂在 PyObjC 会被当 selector，改用模块级 `make_hud_button()`；NSTimer selector 方法必须叫 `tick_`；`NSWindow.setSharingType_(NSWindowSharingNone)` 可确保浮窗不被 screencapture 捕获（实测 pixel 为背景色）。
 - 若 UI 启动崩溃先看 nohup log 的 `objc.BadPrototypeError` / selector 报错；检查 `orb.py` decorators。纯 Python 修改后需重启 GUI 进程（旧 pyc/进程不会自动加载）。
 
