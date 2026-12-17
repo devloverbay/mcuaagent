@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import difflib
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ from ..decision.hint_clients import (
 )
 from ..decision.planner_llm import LLMPlanner
 from ..exec.executor import ActionExecutor
+from ..exec.text_strokes import apply_text_strokes_override
 from ..mac import apps as mac_apps
 from ..mac import capture, windows
 from ..mac.capture import data_url_from_pil
@@ -164,6 +166,30 @@ def _plan_signature(plan: Plan) -> str:
 def _hint_sig(hint: Any) -> str:
     h = hint if isinstance(hint, dict) else {}
     return f"{normalize_action(h.get('action'))}|{str(h.get('target') or '')}|{str(h.get('text') or '')}|{str(h.get('keys') or '')}"
+
+
+def _hints_duplicate(a: Any, b: Any) -> bool:
+    """True if two hints are the same action with essentially the same target (exact or near-duplicate).
+
+    A success-branch prefetch is computed from the pre-action screenshot, so it often predicts the just-
+    succeeded click again with slightly reworded target text (e.g. "备忘录窗口顶部工具栏中的标记按钮" vs
+    "备忘录顶部工具栏中的标记按钮"); replaying it blindly toggles toolbars/modes. Treat near-identical
+    same-action targets as duplicates too and fall back to a live Predictor on the fresh screenshot.
+    """
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    if _hint_sig(a) == _hint_sig(b):
+        return True
+    act_a, act_b = normalize_action(a.get("action"), ""), normalize_action(b.get("action"), "")
+    if not act_a or act_a != act_b or act_a in ("wait", "scroll", "open_app"):
+        return False
+    ta = " ".join(str(a.get("target") or "").split()).lower()
+    tb = " ".join(str(b.get("target") or "").split()).lower()
+    if not ta or not tb:
+        return False
+    if ta == tb:
+        return True
+    return difflib.SequenceMatcher(None, ta, tb).ratio() >= 0.85
 
 
 def _hist_entry(rec: dict) -> dict:
@@ -1513,6 +1539,20 @@ class HintPipelineRunner:
                                             "error": f"{type(e).__name__}: {e}", "reason": f"{type(e).__name__}: {e}"[:200]}
                         self.timings["execution_ms"] += int((time.perf_counter() - t_e) * 1000)
                         self.timings["execution_calls"] += 1
+                        # For explicit handwritten-text requests (e.g. 手写“你好”), VLM-invented freehand
+                        # strokes are often illegible. Keep the API's canvas_norm but replace strokes with
+                        # deterministic system-font outline polylines (still drawn via mouse by draw_strokes).
+                        if isinstance(exec_res, dict) and exec_res.get("ok"):
+                            try:
+                                drawn_text = apply_text_strokes_override(exec_res, hint, before_obs)
+                                if drawn_text:
+                                    self._note(
+                                        f"  [draw] 文字绘制“{drawn_text}” → 本地字体轮廓矢量笔画"
+                                        f"（font={(exec_res.get('text_render') or {}).get('font', '')}，"
+                                        f"strokes={exec_res.get('count')}，替代模型自由笔画）"
+                                    )
+                            except Exception as e:
+                                self._note(f"  [draw] 文字轮廓渲染跳过：{type(e).__name__}: {e}")
                         if self.trace is not None:
                             self.trace.save_json(f"step_{step_no:03d}_try{attempt}_execution.json", exec_res)
                         self._note(f"  [执行 API] attempt={attempt} status={exec_res.get('status')} action=draw "
@@ -1696,7 +1736,7 @@ class HintPipelineRunner:
                             # executed verbatim (e.g. type_and_enter the same URL again). Never replay the just-
                             # succeeded action blindly — fall back to a live Predictor call on the fresh screenshot.
                             duplicate = bool(pf and pf.get("usable") and isinstance(pf_hint, dict)
-                                             and _hint_sig(pf_hint) == _hint_sig(hint))
+                                             and _hints_duplicate(pf_hint, hint))
                             if pf and pf.get("usable") and not duplicate:
                                 spec_pred = pf.get("pred")
                                 spec_pred_tag = ""
@@ -1778,7 +1818,7 @@ class HintPipelineRunner:
                         pf_pred = (pf or {}).get("pred") if isinstance(pf, dict) else None
                         pf_hint = pf_pred.get("hint") if isinstance(pf_pred, dict) else None
                         duplicate = bool(pf and pf.get("usable") and isinstance(pf_hint, dict)
-                                         and _hint_sig(pf_hint) == _hint_sig(hint))
+                                         and _hints_duplicate(pf_hint, hint))
                         if pf and pf.get("usable") and not duplicate:
                             spec_pred = pf.get("pred")
                             spec_pred_tag = "failure"
