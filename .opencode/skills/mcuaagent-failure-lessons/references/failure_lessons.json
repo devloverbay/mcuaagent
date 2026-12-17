@@ -1,5 +1,5 @@
 {
-  "updated_at": 1797436872.447624,
+  "updated_at": 1797437589.815999,
   "lessons": [
     {
       "symptom": "打开 WPS 新建成绩单表格模版任务失败，超过最大步数（16/15）被判定 TIMEOUT",
@@ -57,21 +57,22 @@
       ]
     },
     {
-      "symptom": "模拟考试任务在点击选项/下一题后反复校验失败并回滚，最终以「子目标校验未通过」失败，未完成交卷与查看成绩",
-      "root_cause": "校验环节对点击类动作的 state_changed 规则判定为 UNKNOWN（页面状态变化未被规则识别），同时 noul 认可度仅 0.00~0.10，低于 θ_verify=0.60；即使规则 PASS 的步骤也因 noul_dissent 被判失败，导致 spec_rollback 反复回退到 step_index 1/2，10 步内无法推进到交卷",
+      "symptom": "考试任务在逐题作答阶段反复校验失败并回滚，最终以「子目标校验未通过（规则 UNKNOWN；noul=0.10 ≤ θ_verify）」失败，未完成交卷与查看成绩",
+      "root_cause": "计划为逐题点击选项+下一题，但点击后页面状态变化未被 state_changed 规则识别（规则 UNKNOWN），且 noul 视觉认可度极低（0.0~0.1），导致每步校验失败并触发 spec_rollback 回到旧步骤索引；同时 cgEvent 点击多次未产生可观测状态变化（target_miss:0.00），而 axpress 点击的步骤（step_006/007/009）noul=0.9 通过，说明点击方式与目标定位不稳定，校验证据不足使流程在回滚循环中耗尽步数",
       "category": "verification_rule",
-      "is_generalizable": false,
-      "fix": "模型建议涉及放宽/跳过校验或安全规则，已拒绝；正确方向是改进候选定位、观测证据与安全重试/重规划，而不是降低校验门槛。",
-      "lesson": "",
-      "confidence": 0.3,
+      "is_generalizable": true,
+      "fix": "1) 对「点击选项/下一题」这类弱视觉变化动作，改用可观测的客观证据做校验：如题目序号/题干文本变化、选项选中态、按钮可用态等 DOM/AX 属性差异，而不是仅依赖像素级 state_changed；2) 优先使用 axpress 等能触发可访问性状态变化的点击方式，cgEvent 点击后若规则 UNKNOWN 应先用 AX 树重新定位目标再重试，而非盲目重复；3) 回滚后应重新规划当前步骤（基于最新页面状态），避免反复回到同一旧步骤索引形成循环；4) 连续多次校验 UNKNOWN 时应触发重新感知/重新规划，而不是继续消耗步数",
+      "lesson": "动作校验必须绑定可观测的客观状态证据（AX/DOM 属性变化），弱视觉变化动作优先用 axpress 并配合重新定位，避免在 UNKNOWN 校验下反复回滚空转",
+      "confidence": 0.8,
       "trace_dir": "/Users/apple/InnoPt/LLMandVLXcua/runs/20261216_235808_帮我考试",
       "signature": "9c8ff5a924bc",
-      "count": 1,
+      "count": 2,
       "first_seen": 1797436744.8242419,
-      "last_seen": 1797436744.8242419,
-      "promoted": false,
+      "last_seen": 1797437589.815999,
+      "promoted": true,
       "trace_examples": [
-        "/Users/apple/InnoPt/LLMandVLXcua/runs/20261216_235808_帮我考试"
+        "/Users/apple/InnoPt/LLMandVLXcua/runs/20261216_235808_帮我考试",
+        "/Users/apple/InnoPt/LLMandVLXcua/runs/20261217_001147_帮我考试"
       ],
       "unsafe_advice": true
     }

@@ -1,0 +1,693 @@
+"""Async Hint Pipeline runner (new three-API architecture, pure-coordinate clicking).
+
+Roles:
+  * Planner API (LLMPlanner): start + replan only.
+  * Predictor API (`PredictorAPIClient`): goal + plan + executed + latest screenshot -> structured hint TEXT +
+    step_index / task_complete / needs_replan / prev_step_ok. Never coordinates.
+  * Local async Executor loop: receives hint, calls the separate 执行 API asynchronously, performs the local OS
+    action (SafetyGuard + single-writer), waits settle, decides step success by screenshot comparison (ROI pixel
+    diff + window/app/title change + delayed recheck), records executed, asks Predictor again; on failure asks
+    Predictor again (or replan after repeated identical failures / max_hints).
+  * 执行 API (`ExecutionAPIClient`): only hint + one screenshot (+ brief previous attempts) -> action + norm1000 point;
+    pure coordinate click, NO AX tree / OCR / candidate list / marks.
+
+The Executor loop is a local async service using asyncio + AsyncClient (requests are async); the 执行 API and
+Predictor API are separate clients with independent endpoint/model/timeout config.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from ..candidates import coords
+from ..decision.hint_clients import (
+    ExecutionAPIClient, HintAPIError, PredictorAPIClient, NEED_POINT_ACTIONS, normalize_action,
+)
+from ..decision.planner_llm import LLMPlanner
+from ..exec.executor import ActionExecutor
+from ..mac import apps as mac_apps
+from ..mac import capture, windows
+from ..mac.capture import data_url_from_pil
+from ..models import AXTree, ActionResult, Candidate, Observation, Plan, PlanStep, Rect, TaskResult
+from ..safety.guard import SafetyGuard
+from ..verify.rules import a_hash_hex, region_diff_ratio
+from .trace import TraceWriter
+
+
+def _overlap(a: Rect, b: Rect) -> float:
+    x1, y1 = max(a.x, b.x), max(a.y, b.y)
+    x2, y2 = min(a.right, b.right), min(a.bottom, b.bottom)
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def capture_light_observation(cfg: Any, phase: str = "before") -> Observation:
+    """Screenshot-only observation: display screenshot + cheap CGWindowList metadata. NO AX tree, NO OCR."""
+    get = cfg.get if hasattr(cfg, "get") else (lambda k, d=None: d)
+    t0 = time.perf_counter()
+    display_index = max(1, int(get("obs.display", 1) or 1))
+    scr = windows.screen_rect(display_index)
+    if scr.w <= 1 or scr.h <= 1:
+        raise RuntimeError(f"无法获取显示器 #{display_index} 的尺寸")
+    img = capture.capture_screen_pil(timeout_s=float(get("obs.capture_timeout_s", 8.0) or 8.0), display_index=display_index)
+    wins = windows.list_windows(on_screen_only=True)
+    stack = [w for w in wins if w.alpha > 0.05 and _overlap(w.bounds, scr) > 0]
+    ordered = [w for _, w in sorted(enumerate(stack), key=lambda p: (-p[1].layer, p[0]))]
+    mypid = os.getpid()
+    try:
+        run_meta = {int(a.get("pid", 0)): a for a in windows.running_apps() if int(a.get("pid", 0)) > 0}
+    except Exception:
+        run_meta = {}
+
+    def _own(w) -> bool:
+        return w.pid == mypid or (w.title or "").startswith(("MCUAAgent v", "MacAgent v"))
+
+    def _normal(w) -> bool:
+        if w.layer != 0 or w.alpha <= 0.05 or _own(w) or w.pid <= 0:
+            return False
+        if w.bounds.w < 120 or w.bounds.h < 80:
+            return False
+        if w.bounds.area > 0 and _overlap(w.bounds, scr) / w.bounds.area < 0.15:
+            return False
+        return True
+
+    top_win = next((w for w in ordered if _normal(w)), None)
+    if top_win is not None:
+        meta = run_meta.get(top_win.pid) or {}
+        bundle = str(meta.get("bundle_id") or "")
+        name = str(meta.get("name") or top_win.owner_name or "")
+        if not bundle:
+            try:
+                info = windows.app_info_for_pid(top_win.pid, fallback_name=top_win.owner_name)
+                bundle = str(info.get("bundle_id") or bundle)
+                name = str(info.get("name") or name)
+            except Exception:
+                pass
+        pid = int(top_win.pid)
+    else:
+        try:
+            fa = windows.frontmost_app()
+        except Exception:
+            fa = {}
+        pid = int(fa.get("pid") or 0)
+        bundle = str(fa.get("bundle_id") or "")
+        name = str(fa.get("name") or "")
+    protected = []
+    for w in stack:
+        if w.layer == 0 and int(getattr(w, "sharing_state", 1)) == 0 and not _own(w) and _overlap(w.bounds, scr) >= 0.01 * scr.w * scr.h:
+            label = f"{w.owner_name}: {w.title}".strip(": ")
+            if label not in protected:
+                protected.append(label)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    obs = Observation(
+        phase=phase, app_pid=pid, app_name=name, app_bundle=bundle, window=top_win, mode="screen",
+        screen_bounds=scr, windows=ordered, capture_protected=protected, screenshot=img,
+        screenshot_phash=a_hash_hex(img), ax=AXTree(nodes=[]), dom_nodes=[], ocr_nodes=[], ocr_used=False,
+        timing_ms={"observe_total_ms": elapsed_ms, "capture_ms": elapsed_ms, "ax_ms": 0, "ocr_ms": 0},
+    )
+    return obs
+
+
+def light_obs_summary(obs: Observation) -> dict:
+    win = obs.window
+    return {
+        "app": obs.app_name or obs.app_bundle,
+        "bundle": obs.app_bundle,
+        "window_title": win.title if win else "",
+        "window_id": win.window_id if win else None,
+        "window_bounds_pt": win.bounds.to_dict() if win else None,
+        "screen_bounds_pt": obs.screen_bounds.to_dict() if obs.screen_bounds else None,
+        "capture_protected_windows": getattr(obs, "capture_protected", []),
+        "note": "light observation: screenshot + window metadata only (no AX tree / OCR); all clicks are pure coordinates.",
+    }
+
+
+def _frame_hash(obs: Observation) -> str:
+    img = getattr(obs, "screenshot", None)
+    if img is None:
+        return ""
+    try:
+        h = hashlib.blake2b(digest_size=10)
+        h.update(f"{img.size[0]}x{img.size[1]}".encode())
+        h.update(img.convert("RGB").tobytes())
+        return h.hexdigest()
+    except Exception:
+        return obs.screenshot_phash or ""
+
+
+def _plan_signature(plan: Plan) -> str:
+    return json.dumps({"steps": [s.to_dict() for s in (plan.steps or [])], "done_rule": plan.done_rule or {}},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def _hist_entry(rec: dict) -> dict:
+    hint = rec.get("hint") or {}
+    return {
+        "step": rec.get("step_id"), "instruction": rec.get("instruction", "")[:80],
+        "action": hint.get("action", ""), "choice": hint.get("target", "")[:60],
+        "passed": rec.get("verify") == "CHANGED", "rule": "pixel_diff",
+        "reason": str(rec.get("note") or rec.get("verify") or "")[:180],
+        "source": "hint_pipeline",
+    }
+
+
+class HintPipelineRunner:
+    """Async local Executor loop + Predictor API + separate 执行 API; planner called only start/replan."""
+
+    def __init__(
+        self,
+        cfg,
+        *,
+        planner: LLMPlanner,
+        executor: ActionExecutor,
+        safety: SafetyGuard,
+        on_event: Optional[Callable[[str, dict], None]] = None,
+        runs_dir: Optional[str] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
+        predictor_client: Optional[PredictorAPIClient] = None,
+        execution_client: Optional[ExecutionAPIClient] = None,
+        capture_fn: Optional[Callable[[Any, str], Observation]] = None,
+    ):
+        self.cfg = cfg
+        get = cfg.get if hasattr(cfg, "get") else (lambda k, d=None: d)
+        self.planner = planner
+        self.executor = executor
+        self.safety = safety
+        self.on_event = on_event
+        self.runs_dir = runs_dir or str(get("logging.runs_dir", "runs"))
+        self.should_stop = should_stop or (lambda: False)
+        self._predictor = predictor_client
+        self._execution = execution_client
+        self._capture_fn = capture_fn or capture_light_observation
+        self.image_max_side = int(get("hint_pipeline.image_max_side", 1024) or 1024)
+        self.max_attempts = max(1, int(get("hint_pipeline.max_attempts", 2) or 2))
+        self.max_hints = max(1, int(get("hint_pipeline.max_hints", 25) or 25))
+        self.settle_ms = max(0, int(get("hint_pipeline.settle_ms", 120) or 0))
+        self.recheck_delay_ms = max(0, int(get("hint_pipeline.recheck_delay_ms", 250) or 0))
+        self.pixel_diff_threshold = float(get("hint_pipeline.pixel_diff_threshold", 0.004) or 0.004)
+        self.roi_margin_norm = float(get("hint_pipeline.roi_margin_norm", 12.0) or 12.0)
+        self.analysis_width = int(get("verify.image_analysis_width", 720) or 720)
+        self.open_app_wait_s = float(get("verify.open_app_wait_s", 5.0) or 5.0)
+        self.history_for_llm = int(get("runtime.history_for_llm", 4) or 4)
+        self.trace: Optional[TraceWriter] = None
+        self._last_obs: Optional[Observation] = None
+        self.timings = {"plan_ms": 0, "predictor_ms": 0, "execution_ms": 0, "obs_ms": 0, "action_ms": 0,
+                        "verify_ms": 0, "settle_ms": 0, "hints": 0, "attempts": 0, "changed": 0, "unchanged": 0,
+                        "replans": 0, "predictor_calls": 0, "execution_calls": 0}
+
+    # ------------------------------------------------------------------ helpers
+    def _emit(self, kind: str, **data: Any) -> None:
+        if self.on_event:
+            try:
+                self.on_event(kind, data)
+            except Exception:
+                pass
+
+    def _note(self, text: str) -> None:
+        self._emit("note", text=text)
+
+    def _stop(self) -> bool:
+        try:
+            return bool(self.should_stop())
+        except Exception:
+            return False
+
+    def _light_observe(self, phase: str, step_no: int, trace_prefix: str) -> Observation:
+        t0 = time.perf_counter()
+        obs = self._capture_fn(self.cfg, phase)
+        ms = int((time.perf_counter() - t0) * 1000)
+        self.timings["obs_ms"] += ms
+        self._emit("obs", obs=obs, step=step_no, phase=phase)
+        if self.trace is not None:
+            self.trace.save_image(f"{trace_prefix}.png", obs.screenshot)
+            self.trace.save_json(f"{trace_prefix}_obs.json", light_obs_summary(obs))
+        return obs
+
+    def _summary(self, obs: Observation) -> dict:
+        return light_obs_summary(obs)
+
+    def _finish(self, result: TaskResult, status: str, *, detail: str = "", reason: str = "",
+                attribution: str = "", hints_used: int = 0, done_source: str = "") -> TaskResult:
+        result.status = status
+        result.detail = detail
+        result.reason = reason
+        result.attribution = attribution
+        result.steps_used = hints_used
+        result.done_source = done_source
+        result.finished_at = time.time()
+        result.elapsed_ms = int((result.finished_at - result.started_at) * 1000)
+        if self.trace is not None:
+            self.trace.save_json("timings.json", {**self.timings, "elapsed_ms": result.elapsed_ms,
+                                                  "status": status})
+            self.trace.finish(result)
+        self._emit("note", text=(
+            f"\n  [finish] {status} · hints={hints_used} elapsed={result.elapsed_ms}ms"
+            + (f" · 归因 {attribution}" if attribution else "")
+            + (f"\n          原因：{reason}" if reason else "")
+            + (f"\n          breakdown: plan={self.timings['plan_ms']}ms predictor={self.timings['predictor_ms']}ms"
+               f"×{self.timings['predictor_calls']} execution={self.timings['execution_ms']}ms×{self.timings['execution_calls']}"
+               f" obs={self.timings['obs_ms']}ms action={self.timings['action_ms']}ms verify={self.timings['verify_ms']}ms"
+               f" hints={self.timings['hints']} attempts={self.timings['attempts']}"
+               f" CHANGED={self.timings['changed']} UNCHANGED={self.timings['unchanged']} replans={self.timings['replans']}")
+            + f"\n          trace：{result.trace_dir}"
+        ))
+        if status in ("FAILED", "PAUSED") and bool(self.cfg.get("reflection.enabled", False)):
+            try:
+                from .reflection import reflect_failure_async
+                reflect_failure_async(self.cfg, result.trace_dir, on_event=self._note)
+            except Exception:
+                pass
+        return result
+
+    def _image_url(self, obs: Observation) -> str:
+        return data_url_from_pil(obs.screenshot, max_side=self.image_max_side)
+
+    async def _replan(self, plan: Plan, task: str, obs: Observation, executed: list[dict], failure_reason: str) -> Optional[Plan]:
+        history = [_hist_entry(r) for r in executed[-self.history_for_llm:]]
+        try:
+            new_plan = await asyncio.to_thread(self.planner.replan, plan, task, self._summary(obs), history, failure_reason)
+        except Exception as e:
+            self._note(f"  [plan] replan 异常：{type(e).__name__}: {e}")
+            new_plan = None
+        if new_plan is None:
+            return None
+        if plan.done_rule:
+            new_plan.done_rule = plan.done_rule
+        if _plan_signature(new_plan) == _plan_signature(plan):
+            self._note("  [plan] 重规划结果与当前计划相同，判定无法继续推进")
+            return None
+        new_plan.version = int(getattr(plan, "version", 0) or 0) + 1
+        new_plan.cursor = 0
+        if self.trace is not None:
+            self.trace.save_json(f"plan_v{new_plan.version}.json", new_plan.to_dict())
+        self._emit("plan", plan=new_plan)
+        return new_plan
+
+    def _top_window_at(self, obs: Observation, x_pt: float, y_pt: float):
+        for w in (getattr(obs, "windows", None) or []):
+            if w.alpha > 0.05 and w.bounds.contains_point(x_pt, y_pt):
+                return w
+        return None
+
+    def _point_candidate(self, obs: Observation, point_norm, bbox_norm, action: str, step: PlanStep,
+                         plan: Plan, conf: float = 0.7):
+        """Build a coordinate candidate for local CGEvent click with occlusion/window binding."""
+        frame = obs.frame_bounds()
+        if frame is None or frame.w <= 1 or frame.h <= 1:
+            return None, "no_frame", None
+        x = max(0.0, min(1000.0, float(point_norm[0])))
+        y = max(0.0, min(1000.0, float(point_norm[1])))
+        px, py = coords.norm_to_pt(x, y, frame)
+        top = self._top_window_at(obs, px, py)
+        if top is None:
+            return None, "no_window_at_point", None
+        # Another app's normal window covering the point means we are about to click the wrong app
+        if top.layer == 0 and obs.app_pid and int(top.pid) != int(obs.app_pid) and int(top.pid) != os.getpid():
+            return None, f"occluded_by:{top.owner_name or top.pid}", None
+        # ROI bbox in norm1000: execution API bbox if sane & near point, else point ± roi_margin_norm
+        bb = None
+        if isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) == 4:
+            try:
+                bx, by, bw, bh = [float(v) for v in bbox_norm]
+                if bw > 0 and bh > 0 and (bx - 80) <= x <= (bx + bw + 80) and (by - 80) <= y <= (by + bh + 80):
+                    bb = [bx, by, bw, bh]
+            except (TypeError, ValueError):
+                bb = None
+        if bb is None:
+            m = self.roi_margin_norm
+            x0, y0 = max(0.0, x - m), max(0.0, y - m)
+            bb = [x0, y0, min(1000.0, x + m) - x0, min(1000.0, y + m) - y0]
+        # Candidate geometry around point (for executor click & logging); actual click uses center of this rect
+        size = max(8.0, min(frame.w, frame.h) * 0.012)
+        rect = Rect(px - size / 2.0, py - size / 2.0, size, size)
+        bn = coords.rect_to_norm(rect, frame)
+        cand = Candidate(
+            id="hint_1", source="vision", text=f"纯坐标点 ({x:.0f},{y:.0f})", role="AXVisualPoint",
+            role_description="hint_pipeline 纯坐标点击点", actions=["CLICK:point"], enabled=True,
+            bbox_pt=rect, bbox_norm=bn, point_norm=(x, y), score=conf, rank=1,
+            fingerprint=f"hint|point|{x:.1f},{y:.1f}|{int(round(bn[0]))},{int(round(bn[1]))}",
+            pid=int(top.pid), window_id=int(top.window_id),
+        )
+        return cand, "", {"point_norm": [x, y], "roi_norm": bb, "top": top}
+
+    async def _perform_hint(self, *, hint: dict, exec_res: Optional[dict], obs: Observation, step: PlanStep,
+                            plan: Plan, action: str) -> tuple[ActionResult, list[ActionResult], dict]:
+        """Perform the OS action for one execution-API reply. Returns (final_action, sub_actions, meta)."""
+        meta: dict = {"point_norm": None, "roi_norm": None, "error": ""}
+        sub: list[ActionResult] = []
+        exec_step = copy.copy(step)
+        mapped = {"click": "click", "right_click": "right_click", "double_click": "double_click",
+                  "type": "click", "type_and_enter": "type_and_enter", "type_and_send": "type_and_send",
+                  "key": "click", "open_app": "open_app", "scroll": "scroll"}
+        exec_step.action_hint = mapped.get(action, step.action_hint or "click")
+        # SafetyGuard judges neutral point clicks / keys from the subgoal text; include the hint target/context
+        # so "点击发送/删除/支付" in the hint cannot bypass safety checks.
+        exec_step.instruction = " ".join(x for x in [step.instruction, str(hint.get("target") or ""),
+                                                     str(hint.get("context") or "")] if x)[:240]
+        t0 = time.perf_counter()
+
+        async def _run_click(point, bbox, button_action: str) -> ActionResult:
+            cand, err, meta2 = self._point_candidate(obs, point, bbox, button_action, exec_step, plan,
+                                                     conf=float((exec_res or {}).get("confidence", 0.7) or 0.7))
+            if cand is None:
+                meta["error"] = err
+                return ActionResult(type=button_action, result="failed", error=err, latency_ms=1)
+            meta.update(meta2)
+            return await asyncio.to_thread(self.executor.click_candidate, cand, obs, exec_step, plan,
+                                           action_type=button_action)
+
+        if action in ("click", "right_click", "double_click"):
+            pt = (exec_res or {}).get("point_norm")
+            if not pt:
+                return ActionResult(type=action, result="failed", error="执行 API 未给坐标", latency_ms=1), sub, meta
+            act = await _run_click(pt, (exec_res or {}).get("bbox_norm"), action)
+            sub.append(act)
+            return act, sub, meta
+        if action in ("type", "type_and_enter", "type_and_send"):
+            pt = (exec_res or {}).get("point_norm")
+            if not pt:
+                return ActionResult(type=action, result="failed", error="执行 API 未给输入框坐标", latency_ms=1), sub, meta
+            click_act = await _run_click(pt, (exec_res or {}).get("bbox_norm"), "click")
+            sub.append(click_act)
+            if click_act.result != "ok":
+                return click_act, sub, meta
+            text = str(hint.get("text") or (exec_res or {}).get("text") or "")
+            if not text:
+                try:
+                    text = await asyncio.to_thread(self.planner.write_text, exec_step.text_intent or exec_step.instruction,
+                                                   "", context_summary=exec_step.instruction)
+                except Exception:
+                    text = ""
+            if not text:
+                return ActionResult(type="type_text", result="failed", error="没有可输入的文字", latency_ms=1), sub, meta
+            self._emit("text", text=text)
+            t_act = await asyncio.to_thread(self.executor.type_text, text, exec_step, plan, obs)
+            sub.append(t_act)
+            act = t_act
+            if t_act.result == "ok" and action in ("type_and_enter", "type_and_send"):
+                await asyncio.sleep(max(0.0, float(self.cfg.get("verify.text_send_pause_s", 0.2) or 0.2)))
+                s_act = await asyncio.to_thread(self.executor.press_key, "return", exec_step, plan, obs)
+                sub.append(s_act)
+                act = s_act
+            return act, sub, meta
+        if action == "key":
+            keys = str(hint.get("keys") or (exec_res or {}).get("keys") or "").strip()
+            if not keys:
+                return ActionResult(type="press_key", result="failed", error="hint 缺少快捷键 keys", latency_ms=1), sub, meta
+            act = await asyncio.to_thread(self.executor.press_key, keys, exec_step, plan, obs)
+            sub.append(act)
+            return act, sub, meta
+        if action == "open_app":
+            target = str(hint.get("target") or hint.get("text") or (exec_res or {}).get("text") or "").strip()
+            if not target:
+                return ActionResult(type="open_app", result="failed", error="hint 缺少 open_app 目标", latency_ms=1), sub, meta
+            act = await asyncio.to_thread(self.executor.open_app, target, exec_step, plan, obs)
+            sub.append(act)
+            if act.result == "ok":
+                # open -a returns before the app becomes frontmost; give it a short fixed settle instead of a
+                # long blocking poll (obs after action verifies app/window change; failure goes back to Predictor)
+                await asyncio.sleep(min(0.6, max(0.2, self.open_app_wait_s * 0.1)))
+            return act, sub, meta
+        if action == "scroll":
+            dy = float(hint.get("dy", -10) if hint.get("dy") is not None else (exec_res or {}).get("dy", -10) or -10)
+            dx = float(hint.get("dx", 0) if hint.get("dx") is not None else (exec_res or {}).get("dx", 0) or 0)
+            act = await asyncio.to_thread(self.executor.scroll, dy, obs, dx=dx,
+                                          duration_s=hint.get("duration_s"), speed=hint.get("speed"))
+            sub.append(act)
+            return act, sub, meta
+        return ActionResult(type=action, result="failed", error=f"hint_pipeline 暂不支持动作 {action}（请 replan）", latency_ms=1), sub, meta
+
+    def _verify_change(self, before: Observation, after: Observation, *, point_norm, roi_norm, action_type: str) -> dict:
+        """Single-step success = screenshot comparison shows change (ROI around target + window/app/title change)."""
+        t0 = time.perf_counter()
+        out: dict[str, Any] = {"status": "UNCHANGED", "method": "roi_pixel_diff", "ratio": 0.0,
+                               "threshold": self.pixel_diff_threshold, "roi_norm": roi_norm,
+                               "window_changed": False, "delayed_recheck": False}
+        if before is None or after is None or before.screenshot is None or after.screenshot is None:
+            out["status"] = "UNKNOWN"; out["reason"] = "缺少前后截图"
+            self.timings["verify_ms"] += int((time.perf_counter() - t0) * 1000)
+            return out
+        # app / window / title change is already a strong change signal (open_app, dialog open/close, switch)
+        b_app, a_app = (before.app_pid, before.app_bundle), (after.app_pid, after.app_bundle)
+        b_win, a_win = before.window, after.window
+        if b_app != a_app:
+            out.update(status="CHANGED", window_changed=True, reason="app_changed")
+        elif (b_win is None) != (a_win is None) or (b_win and a_win and (b_win.window_id != a_win.window_id)):
+            out.update(status="CHANGED", window_changed=True, reason="window_changed")
+        elif b_win and a_win and ((b_win.title or "") != (a_win.title or "")):
+            out.update(status="CHANGED", window_changed=True, reason="window_title_changed")
+        if before.screenshot.size != after.screenshot.size:
+            out.update(status="CHANGED", window_changed=True, reason="screenshot_size_changed")
+        if out["status"] != "CHANGED":
+            ratio = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=roi_norm,
+                                      margin_norm=self.roi_margin_norm, analysis_width=self.analysis_width)
+            out["ratio"] = round(ratio, 5)
+            out["status"] = "CHANGED" if ratio > self.pixel_diff_threshold else "UNCHANGED"
+        self.timings["verify_ms"] += int((time.perf_counter() - t0) * 1000)
+        return out
+
+    def _record_attempt(self, step_index: int, step: PlanStep, hint: dict, action: str, point, roi,
+                        exec_res: Optional[dict], run_act: ActionResult, verify: dict, attempt: int) -> dict:
+        return {
+            "attempt": attempt, "status": "CHANGED" if verify.get("status") == "CHANGED" else
+            ("UNCHANGED" if verify.get("status") == "UNCHANGED" else "UNKNOWN"),
+            "action": action, "point_norm": point,
+            "target": hint.get("target", ""), "text": hint.get("text", ""), "keys": hint.get("keys", ""),
+            "result": run_act.result, "error": run_act.error or "",
+            "verify": verify,
+            "execution_api": {k: (exec_res or {}).get(k) for k in ("status", "confidence", "reason", "bbox_norm")},
+        }
+
+    async def _predict(self, *, task: str, plan: Plan, cursor: int, executed: list[dict], obs: Observation,
+                       previous_failure: Optional[dict], step_no: int) -> dict:
+        t0 = time.perf_counter()
+        try:
+            resp = await self._predictor.predict(
+                task=task, plan_dict=plan.to_dict(), cursor=cursor, executed=list(executed),
+                image_data_url=self._image_url(obs), previous_failure=previous_failure, max_attempts=self.max_attempts,
+            )
+        except Exception as e:
+            resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        self.timings["predictor_ms"] += int((time.perf_counter() - t0) * 1000)
+        self.timings["predictor_calls"] += 1
+        if self.trace is not None:
+            self.trace.save_json(f"step_{step_no:03d}_predictor.json", resp)
+        return resp
+
+    # ------------------------------------------------------------------ async main loop
+    async def _run_async(self, task: str) -> TaskResult:
+        self.trace = TraceWriter(self.runs_dir, task, self.cfg)
+        result = TaskResult(task=task, trace_dir=str(self.trace.dir))
+        own_predictor = self._predictor is None
+        own_execution = self._execution is None
+        if own_predictor:
+            self._predictor = PredictorAPIClient(self.cfg)
+        if own_execution:
+            self._execution = ExecutionAPIClient(self.cfg)
+        try:
+            try:
+                obs = await asyncio.to_thread(self._light_observe, "initial", 0, "initial")
+            except Exception as e:
+                return self._finish(result, "FAILED", detail="观测失败", reason=f"截图观测失败: {e}", attribution="OBS_ERROR")
+            t_plan = time.perf_counter()
+            plan = await asyncio.to_thread(self.planner.plan, task, self._summary(obs))
+            self.timings["plan_ms"] += int((time.perf_counter() - t_plan) * 1000)
+            self.trace.save_json("plan_v0.json", plan.to_dict())
+            self._emit("plan", plan=plan, ms=self.timings["plan_ms"])
+            self._note(f"  [hint] 架构：Planner(开始/replan) + Predictor(只出 hint) + 本地异步 Executor 循环 + 执行 API(hint+一张图，纯坐标)；"
+                       f"轻量观测=纯截图+窗口元数据（无 AX 树/OCR/候选）")
+
+            executed: list[dict] = []
+            hints_used = 0
+            cursor = 0
+            previous_failure: Optional[dict] = None
+            failure_counts: dict[str, int] = {}
+            last_obs = obs
+            step_no = 1
+
+            while True:
+                if self._stop():
+                    return self._finish(result, "ABORTED", detail="用户停止", reason="stopped by user", attribution="ABORTED", hints_used=hints_used)
+                if hints_used >= self.max_hints:
+                    return self._finish(result, "FAILED", detail="超过最大 hint 数", reason=f"hints_used {hints_used} >= max_hints={self.max_hints}",
+                                        attribution="TIMEOUT", hints_used=hints_used)
+                # ---- Predictor API (async): sees goal + plan + executed + latest screenshot
+                t_pred = time.perf_counter()
+                pred = await self._predict(task=task, plan=plan, cursor=cursor, executed=executed, obs=last_obs,
+                                           previous_failure=previous_failure, step_no=step_no)
+                if not pred.get("ok"):
+                    return self._finish(result, "FAILED", detail="Predictor 调用失败", reason=str(pred.get("error") or "unknown")[:240],
+                                        attribution="ENV", hints_used=hints_used)
+                prev_ok = pred.get("prev_step_ok")
+                prev_note = pred.get("prev_step_note") or ""
+                self._note(f"  [predictor] step_index={pred.get('step_index')} task_complete={pred.get('task_complete')} "
+                           f"needs_replan={pred.get('needs_replan')} prev_ok={prev_ok} reason={str(pred.get('reason') or '')[:90]}")
+                if prev_ok is False and executed:
+                    self._note(f"  [predictor] 上一步复核未通过：{prev_note[:100]}")
+                if pred.get("task_complete"):
+                    return self._finish(result, "SUCCESS", detail="任务完成（Predictor 判定）",
+                                        reason=f"task_complete: {str(pred.get('reason') or '')[:160]}",
+                                        hints_used=hints_used, done_source="predictor")
+                if pred.get("needs_replan"):
+                    self.timings["replans"] += 1
+                    why = f"Predictor needs_replan: {pred.get('reason') or prev_note or 'screenshot/plan mismatch'}"
+                    new_plan = await self._replan(plan, task, last_obs, executed, why)
+                    if new_plan is None:
+                        return self._finish(result, "FAILED", detail="重规划失败", reason=why, attribution="PLAN_WRONG", hints_used=hints_used)
+                    plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
+                    continue
+                hint = pred.get("hint")
+                step_index = int(pred.get("step_index", cursor) or 0)
+                if not isinstance(hint, dict) or not hint.get("action"):
+                    why = f"Predictor 未给出有效 hint：{pred.get('reason') or ''}"[:240]
+                    return self._finish(result, "FAILED", detail="Predictor 无 hint", reason=why, attribution="PLAN_WRONG", hints_used=hints_used)
+                if not plan.steps:
+                    return self._finish(result, "FAILED", detail="计划为空", reason="当前计划没有子目标", attribution="PLAN_WRONG", hints_used=hints_used)
+                if step_index >= len(plan.steps):
+                    # plan steps all executed but Predictor didn't mark task_complete -> ask Planner to repair plan
+                    self.timings["replans"] += 1
+                    why = f"计划步骤已全部执行（step_index={step_index}/{len(plan.steps)}），但任务尚未完成：{pred.get('reason') or ''}"
+                    new_plan = await self._replan(plan, task, last_obs, executed, why)
+                    if new_plan is None:
+                        return self._finish(result, "FAILED", detail="计划已执行完但未完成", reason=why, attribution="VERIFY_WRONG", hints_used=hints_used)
+                    plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
+                    continue
+                cursor = step_index
+                plan.cursor = cursor
+                step = plan.steps[cursor]
+                action = normalize_action(hint.get("action"), "click")
+                hint["action"] = action
+                hints_used += 1
+                self.timings["hints"] += 1
+                self._note(f"  [hint #{hints_used}] step={cursor + 1}「{step.instruction[:40]}」action={action} "
+                           f"target={str(hint.get('target') or '')[:60]} text={str(hint.get('text') or '')[:40]!r} "
+                           f"keys={hint.get('keys') or ''} conf={float(hint.get('confidence') or 0):.2f}")
+                if self.trace is not None:
+                    self.trace.save_json(f"step_{step_no:03d}_hint.json", {"hint": hint, "step_index": cursor,
+                                                                          "predictor": pred, "executed_count": len(executed)})
+
+                # ---- Executor loop for this hint: async 执行 API calls + local action + pixel-diff verify
+                hint_attempts: list[dict] = []
+                hint_success = False
+                last_after: Optional[Observation] = last_obs
+                for attempt in range(1, self.max_attempts + 1):
+                    if self._stop():
+                        return self._finish(result, "ABORTED", detail="用户停止", reason="stopped by user", attribution="ABORTED", hints_used=hints_used)
+                    before_obs = last_obs if attempt == 1 else last_after or last_obs
+                    exec_res: Optional[dict] = None
+                    if action in NEED_POINT_ACTIONS:
+                        t_e = time.perf_counter()
+                        try:
+                            exec_res = await self._execution.execute(hint, self._image_url(before_obs), list(hint_attempts))
+                        except Exception as e:
+                            exec_res = {"ok": False, "status": "failed", "error": f"{type(e).__name__}: {e}", "reason": str(e)[:200]}
+                        self.timings["execution_ms"] += int((time.perf_counter() - t_e) * 1000)
+                        self.timings["execution_calls"] += 1
+                        if self.trace is not None:
+                            self.trace.save_json(f"step_{step_no:03d}_try{attempt}_execution.json", exec_res)
+                        self._note(f"  [执行 API] attempt={attempt} status={exec_res.get('status')} action={exec_res.get('action')} "
+                                   f"point={exec_res.get('point_norm')} bbox={exec_res.get('bbox_norm')} conf={float(exec_res.get('confidence') or 0):.2f} "
+                                   f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:70]}")
+                        if not exec_res.get("ok"):
+                            hint_attempts.append({"attempt": attempt, "status": "FAILED", "action": action,
+                                                  "verify": {"status": "UNKNOWN"}, "error": str(exec_res.get("reason") or exec_res.get("error") or "")[:160],
+                                                  "execution_api": {k: exec_res.get(k) for k in ("status", "reason")}})
+                            self.timings["attempts"] += 1
+                            continue
+                    t_a = time.perf_counter()
+                    final_act, sub_actions, meta = await self._perform_hint(
+                        hint=hint, exec_res=exec_res, obs=before_obs, step=step, plan=plan, action=action)
+                    self.timings["action_ms"] += int((time.perf_counter() - t_a) * 1000)
+                    self._emit("action", step=step_no, retry=attempt - 1, action=final_act, actions=sub_actions)
+                    if self.trace is not None:
+                        self.trace.save_json(f"step_{step_no:03d}_try{attempt}_action.json", {
+                            "primary": final_act.to_dict(), "actions": [a.to_dict() for a in sub_actions],
+                            "point_norm": meta.get("point_norm"), "roi_norm": meta.get("roi_norm"),
+                        })
+                    # settle + screenshot compare
+                    if final_act.result == "ok":
+                        if self.settle_ms:
+                            await asyncio.sleep(self.settle_ms / 1000.0)
+                        after_obs = await asyncio.to_thread(self._light_observe, "after", step_no, f"step_{step_no:03d}_try{attempt}_after")
+                    else:
+                        after_obs = None
+                    verify = self._verify_change(before_obs, after_obs, point_norm=meta.get("point_norm"),
+                                                 roi_norm=meta.get("roi_norm"), action_type=final_act.type)
+                    verify["delayed_recheck"] = False
+                    if final_act.result == "ok" and verify.get("status") == "UNCHANGED" and self.recheck_delay_ms > 0:
+                        await asyncio.sleep(self.recheck_delay_ms / 1000.0)
+                        after2 = await asyncio.to_thread(self._light_observe, "after_recheck", step_no, f"step_{step_no:03d}_try{attempt}_after2")
+                        verify2 = self._verify_change(before_obs, after2, point_norm=meta.get("point_norm"),
+                                                      roi_norm=meta.get("roi_norm"), action_type=final_act.type)
+                        verify2["delayed_recheck"] = True
+                        if verify2.get("status") == "CHANGED":
+                            after_obs = after2
+                            verify = verify2
+                        else:
+                            verify["recheck_ratio"] = verify2.get("ratio")
+                    if self.trace is not None:
+                        self.trace.save_json(f"step_{step_no:03d}_try{attempt}_verify.json", verify)
+                    self._note(f"  [verify] single-step={verify.get('status')} ratio={verify.get('ratio')} "
+                               f"threshold={verify.get('threshold')} roi={meta.get('roi_norm')} "
+                               + (f"reason={verify.get('reason')}" if verify.get("reason") else "")
+                               + (" (delayed recheck)" if verify.get("delayed_recheck") else ""))
+                    rec_attempt = self._record_attempt(cursor, step, hint, action, meta.get("point_norm"), meta.get("roi_norm"),
+                                                       exec_res, final_act, verify, attempt)
+                    hint_attempts.append(rec_attempt)
+                    self.timings["attempts"] += 1
+                    if verify.get("status") == "CHANGED":
+                        self.timings["changed"] += 1
+                        hint_success = True
+                        last_after = after_obs
+                        break
+                    self.timings["unchanged"] += 1
+                    if final_act.result != "ok":
+                        self._note(f"  [exec] 动作未成功：{final_act.error or final_act.result}")
+                # ---- hint finished (success or failed): record executed, then Predictor again
+                if hint_success:
+                    hr = {"step_id": cursor + 1, "instruction": step.instruction, "hint": hint,
+                          "attempts": hint_attempts, "verify": "CHANGED", "note": "screenshot changed"}
+                    executed.append(hr)
+                    last_obs = last_after or last_obs
+                    cursor = min(cursor, len(plan.steps) - 1)
+                    previous_failure = None
+                    step_no += 1
+                    continue
+                # failed after all attempts -> ask Predictor again (new hint), force replan on repeated identical failures
+                hr = {"step_id": cursor + 1, "instruction": step.instruction, "hint": hint,
+                      "attempts": hint_attempts, "verify": "UNCHANGED", "note": "image did not change after attempts"}
+                executed.append(hr)
+                if last_after is not None:
+                    last_obs = last_after
+                sig = f"{cursor}|{action}|{hint.get('target', '')}|{hint.get('keys', '')}"
+                failure_counts[sig] = failure_counts.get(sig, 0) + 1
+                previous_failure = {"step_index": cursor, "hint": hint, "attempts": hint_attempts[-2:],
+                                    "reason": "截图对比无变化 / 动作失败，hint 未生效"}
+                step_no += 1
+                if failure_counts[sig] >= 3:
+                    self.timings["replans"] += 1
+                    why = f"同一 hint 连续失败 3 次：{action} {str(hint.get('target') or '')[:60]}"
+                    new_plan = await self._replan(plan, task, last_obs, executed, why)
+                    if new_plan is None:
+                        return self._finish(result, "FAILED", detail="执行失败", reason=why, attribution="EXEC_FAIL", hints_used=hints_used)
+                    plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
+                # loop again -> Predictor sees executed (with failure attempts) + latest screenshot
+        finally:
+            if own_predictor and self._predictor is not None:
+                try:
+                    await self._predictor.aclose()
+                except Exception:
+                    pass
+            if own_execution and self._execution is not None:
+                try:
+                    await self._execution.aclose()
+                except Exception:
+                    pass
+
+    def run(self, task: str) -> TaskResult:
+        return asyncio.run(self._run_async(task))

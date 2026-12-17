@@ -127,6 +127,11 @@ _ENV_OVERRIDES: dict[str, tuple[str, type]] = {
     "MCUAAGENT_SCROLL_FREQUENCY": ("scroll.frequency", int),
     "MCUAAGENT_REFLECTION_ENABLED": ("reflection.enabled", bool),
     "MCUAAGENT_REFLECTION_SKILLS_DIR": ("reflection.skills_dir", str),
+    "MCUAAGENT_HINT_PIPELINE_ENABLED": ("hint_pipeline.enabled", bool),
+    "MCUAAGENT_EXECUTION_MODEL": ("hint_pipeline.execution.model", str),
+    "MCUAAGENT_EXECUTION_BASE_URL": ("hint_pipeline.execution.base_url", str),
+    "MCUAAGENT_PREDICTOR_MODEL": ("hint_pipeline.predictor.model", str),
+    "MCUAAGENT_PREDICTOR_BASE_URL": ("hint_pipeline.predictor.base_url", str),
 }
 
 

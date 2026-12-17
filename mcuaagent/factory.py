@@ -12,6 +12,7 @@ from .decision.planner_llm import LLMPlanner
 from .decision.router import DecisionRouter
 from .exec.executor import ActionExecutor
 from .obs.observer import Observer
+from .runtime.hint_runner import HintPipelineRunner
 from .runtime.orchestrator import Orchestrator
 from .runtime.speculative_runner import SpeculativeRunner
 from .safety.guard import SafetyGuard
@@ -62,7 +63,14 @@ def build_agent(
     noul_verifier = NoulVerifier(client, cfg)
     verifier = Verifier(cfg, rule_engine, noul_verifier)
     builder = CandidateBuilder(cfg)
-    if bool(cfg.get("speculation.enabled", False)) and callable(getattr(client, "complete_json", None)):
+    if (not use_mock) and bool(cfg.get("hint_pipeline.enabled", False)):
+        # 新三 API 异步架构：Planner(开始/replan) + Predictor(只出 hint) + 本地异步 Executor 循环 +
+        # 独立执行 API(hint+一张图，纯坐标点击)；不读 AX 树/OCR/候选。
+        orchestrator = HintPipelineRunner(
+            cfg, planner=planner, executor=executor, safety=safety,
+            on_event=on_event, runs_dir=runs_dir, should_stop=should_stop,
+        )
+    elif bool(cfg.get("speculation.enabled", False)) and callable(getattr(client, "complete_json", None)):
         # 全 DeepSeek + 2–3 路超前推理滚动窗口（替代阻塞式单步决策主循环）
         orchestrator = SpeculativeRunner(
             cfg, observer=observer, planner=planner, executor=executor, verifier=verifier,

@@ -58,6 +58,27 @@ llm:
 execution:
   select_all_before_type: true
 
+hint_pipeline:
+  # 新三 API 异步架构（默认启用）：
+  #   Planner API = deepseek-flash（开始/replan）；Predictor API 输出 hint 文本（不给坐标）；
+  #   本地 Executor 异步循环；执行 API 只拿 hint + 一张截图做纯坐标定位与点击（不读 AX/OCR/候选）
+  enabled: true
+  image_max_side: 1024
+  max_attempts: 2
+  max_hints: 25
+  settle_ms: 120
+  recheck_delay_ms: 250
+  pixel_diff_threshold: 0.004
+  roi_margin_norm: 12
+  predictor:
+    reasoning_effort: none
+    max_tokens: 900
+    timeout_s: 60.0
+  execution:
+    reasoning_effort: none
+    max_tokens: 500
+    timeout_s: 60.0
+
 reflection:
   # 失败/暂停结束后台自动复盘：DeepSeek 总结根因/修复/教训 → 写入 references/failure_lessons.json
   # 未晋升的进 references/pending_lessons.md；重复 ≥min_count 或置信度 ≥high_confidence 自动生成

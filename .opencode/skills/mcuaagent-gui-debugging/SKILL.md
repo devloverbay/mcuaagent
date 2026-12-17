@@ -131,6 +131,20 @@ real failure modes fixed during the all-DeepSeek + speculative look-ahead work
   - Direct CLI: `mcuaagent draw -c configs/all_deepseek_speculative.yaml --deepseek "画一只简笔画小熊猫"`
     or `mcuaagent draw --json plan.json [--canvas x0 y0 x1 y1] [--duration D] [--speed S]`.
 
+## 4.4 Hint 异步管线（`hint_pipeline.enabled: true`，默认用于 all_deepseek profile）
+
+- 三/四角色（`mcuaagent/runtime/hint_runner.py` + `mcuaagent/decision/hint_clients.py`）：
+  - Planner API（`LLMPlanner`）：仅开始 + replan。
+  - Predictor API（`PredictorAPIClient`，独立 endpoint/model 可配 `hint_pipeline.predictor.*`）：输入 goal + plan + executed + 最新截图；只输出文本 hint（`action/target/context/done_when/text/keys/confidence`）与 `step_index/task_complete/needs_replan/prev_step_ok`，**不输出坐标**。
+  - 本地 async Executor 循环（asyncio）：收到 hint 后调用执行 API；动作走 SafetyGuard + 单写者 OS 执行；用截图对比判单步。
+  - 执行 API（`ExecutionAPIClient`，独立 endpoint/model `hint_pipeline.execution.*`）：只收 hint + 一张图 + 最近尝试；输出 action + `point_norm/bbox_norm`；找不到目标返回 not_found/ambiguous，不瞎猜。
+- 观测是 **纯截图 + CGWindow 元数据**（`capture_light_observation`，~200ms），不读 AX 树、不跑 OCR、不建候选/marks；点击一律纯坐标 CGEvent（local `point_candidate` 绑定点击点顶层窗口，跨 app 遮挡直接拒绝）。
+- 动作后**单步成功 = 图片对比有变化**：ROI 来自执行 API `bbox_norm`（否则点 ± `roi_margin_norm`），`region_diff_ratio > hint_pipeline.pixel_diff_threshold`（默认 0.004）或 app/window/title 变化 → CHANGED；UNCHANGED 会延迟 `recheck_delay_ms` 再拍一次复核；仍无变化则记录 attempts 回问 Predictor（同一 hint 连续失败 3 次强制 replan；相同计划 replan 拦截）。
+- 日志：`Hint 异步架构（...纯坐标分离）`、`[predictor] step_index=...`、`[hint #N] ...`、`[执行 API] attempt=... point=...`、`[verify] single-step=CHANGED|UNCHANGED ratio=...`；trace：`step_XXX_hint.json / _tryN_execution.json / _tryN_action.json / _tryN_after.png / _tryN_verify.json`、`timings.json`（predictor/execution_ms、calls、hints、attempts、CHANGED/UNCHANGED、replans）。
+- 新增/修改计划步骤的 `action_hint`：Predictor 可按计划输出 `open_app/key/scroll/type/type_and_enter/type_and_send/click/right_click/double_click`；`draw` 暂不支持（返回 failed → Predictor/replan）。
+- 配置：`configs/all_deepseek_speculative.yaml` 的 `hint_pipeline:`（enabled true、image_max_side 1024、max_attempts 2、max_hints 25、predictor/execution 独立 base_url/model/keys，留空复用 llm.*）。`speculation.enabled` 仅旧 runner 用；factory 优先 hint_pipeline。
+- 实测系统设置任务：3 hints SUCCESS，观测 ~200ms/次、Predictor 约 1.9s/次、执行 API 约 1.2s/次；比旧单步慢的主要原因是 Predictor 每个 hint 都看整图调用一次（含 final 判定）；要再快可让 Predictor 与执行 API 用更快模型/小图/预取，或对直接 `open_app` 步骤免 Predictor。
+
 ## 4.5 Automatic failure post-mortem → skill
 
 - When a run ends `FAILED`/`PAUSED` and `reflection.enabled: true` (all-DeepSeek profile), the runner spawns

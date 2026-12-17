@@ -137,6 +137,8 @@ class AgentController:
             llm_ok = bool(cfg.get("llm.base_url") and cfg.get("llm.model"))
             if mock:
                 mode = "MOCK 2B"
+            elif cfg.get("hint_pipeline.enabled"):
+                mode = "Hint 异步架构（Planner 开始/replan + Predictor 只出 hint + 执行 API 纯坐标分离）"
             elif str(cfg.get("decision.api", "")).lower() == "deepseek":
                 spec_n = int(cfg.get("speculation.width", 3) or 3) if cfg.get("speculation.enabled") else 0
                 mode = f"DeepSeek 决策 @ {cfg.get('llm.base_url')}" + (f" · 超前推理窗口×{spec_n}" if spec_n else " · 同步")

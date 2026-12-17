@@ -105,6 +105,32 @@ vision:
   refine_crop_norm: 300    # 二次裁剪窗口边长（norm1000；300=屏幕 30% 范围）
   min_confidence: 0.25     # 低于该置信度不盲目点击
 
+hint_pipeline:
+  # 新三 API 异步架构：Planner(开始/失败) + Predictor(只出 hint 文本，不给坐标) +
+  # 本地异步 Executor 循环 + 执行 API(只收 hint+一张图，纯坐标点击)，不再读 AX 树/OCR/候选
+  enabled: false
+  image_max_side: 1024
+  max_attempts: 2            # 同一 hint 执行 API 最多尝试次数（每次带 previous_attempts）
+  max_hints: 25              # 单任务最多消费多少个 hint（防死循环）
+  settle_ms: 120             # 动作后首次截图等待
+  recheck_delay_ms: 250      # 图片对比无变化时的延迟复核等待
+  pixel_diff_threshold: 0.004  # ROI 变化像素比例阈值（局部目标区域）
+  roi_margin_norm: 12        # 无 bbox 时围绕点击点的 ROI 半径（norm1000）
+  predictor:
+    base_url: "${MCUAAGENT_PREDICTOR_BASE_URL:-}"   # 留空=复用 llm.base_url
+    api_key: "${MCUAAGENT_PREDICTOR_API_KEY:-}"
+    model: "${MCUAAGENT_PREDICTOR_MODEL:-}"         # 留空=复用 llm.model
+    reasoning_effort: none
+    max_tokens: 900
+    timeout_s: 60.0
+  execution:
+    base_url: "${MCUAAGENT_EXECUTION_BASE_URL:-}"   # 留空=复用 llm.base_url
+    api_key: "${MCUAAGENT_EXECUTION_API_KEY:-}"
+    model: "${MCUAAGENT_EXECUTION_MODEL:-}"         # 留空=复用 llm.model；可换更快的小视觉模型
+    reasoning_effort: none
+    max_tokens: 500
+    timeout_s: 60.0
+
 reflection:
   # 失败自动复盘 → 写入 lessons / 自动生成 mcuaagent-failure-lessons skill
   enabled: false            # 全 DeepSeek + 超前推理配置里开启；env MCUAAGENT_REFLECTION_ENABLED=1
