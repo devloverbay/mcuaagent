@@ -7,7 +7,7 @@ import time
 
 import httpx
 import pytest
-from PIL import ImageDraw
+from PIL import Image, ImageDraw
 
 from helpers import make_cfg, make_image, make_obs, make_window
 
@@ -1026,3 +1026,151 @@ def test_predictor_prompt_marks_speculative_mode():
     asyncio.run(client.aclose())
     assert res["ok"] and res["hint"]["target"] == "保存"
     assert "超前预测模式" in seen[0] and "不要因为截图还没显示上一步变化" in seen[0]
+
+
+def test_draw_verify_samples_stroke_path_for_thin_strokes_and_ignores_unrelated_changes(tmp_path):
+    from mcuaagent.runtime.hint_runner import _stroke_polylines_global
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    # canvas [100,100,900,900] on a 1000x1000 screen -> px [50,50,450,450]; stroke y=300 -> px 170
+    canvas = [100.0, 100.0, 900.0, 900.0]
+    strokes = [{"points": [[100, 300], [200, 300]], "closed": False, "smooth": False}]
+    before = _screen_obs(img0, phase="before")
+    path = _stroke_polylines_global(canvas, strokes, before.frame_bounds())
+    runner = HintPipelineRunner(make_cfg(hint_pipeline__enabled=True, logging__runs_dir=str(tmp_path)),
+                                planner=_FakePlanner(), executor=_FakeExecutor(), safety=_FakeSafety(),
+                                runs_dir=str(tmp_path))
+    # 1) a thin 1px stroke changes well below the old ROI threshold, but path sampling must detect it
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).line([(90, 170), (130, 170)], fill=(0, 0, 0), width=1)
+    v1 = runner._verify_change(before, _screen_obs(img1, phase="after"), point_norm=None,
+                               roi_norm=[100, 100, 800, 800], action_type="draw", draw_path=path)
+    assert v1["status"] == "CHANGED" and v1["reason"] == "draw_stroke_pixels_changed"
+    assert v1["roi_ratio"] < 0.002 and v1["draw_path_fraction"] >= 0.9
+    # 2) no ink on the path, only an unrelated UI/toolbar change elsewhere -> must NOT count as drawn
+    img2 = img0.copy()
+    ImageDraw.Draw(img2).rectangle((5, 5, 30, 30), fill=(0, 0, 0))
+    v2 = runner._verify_change(before, _screen_obs(img2, phase="after"), point_norm=None,
+                               roi_norm=[100, 100, 800, 800], action_type="draw", draw_path=path)
+    assert v2["status"] == "UNCHANGED" and v2["draw_path_fraction"] == 0.0
+
+
+def test_draw_uses_fresh_live_predictor_instead_of_stale_prefetch(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    # exact map of canvas [100,200,900,900] + stroke points -> px (90,135),(250,275),(410,380)
+    ImageDraw.Draw(img1).line([(90, 135), (250, 275), (410, 380)], fill=(0, 0, 0), width=4)
+    plan = Plan(goal="画线", steps=[PlanStep(1, "画一条线", action_hint="draw")], done_rule={})
+    hint = {"action": "draw", "target": "空白画布", "text": "一条线", "confidence": 0.9}
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "开始画", "hint": hint},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "已画出线", "hint": None},
+    ])
+    draw_plan = {"ok": True, "status": "action", "action": "draw", "canvas_norm": [100.0, 200.0, 900.0, 900.0],
+                 "strokes": [{"closed": False, "smooth": False, "points": [[100, 100], [500, 500], [900, 800]]}],
+                 "count": 1, "total_points": 3, "confidence": 0.9, "reason": "画线"}
+    execution = _FakeExecution([], draw_replies=[draw_plan])
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__direct_first_step=False,
+                   hint_pipeline__speculative_prefetch=True, hint_pipeline__speculative_prefetch_failure=True,
+                   hint_pipeline__max_attempts=1, hint_pipeline__max_hints=5, hint_pipeline__settle_ms=0,
+                   hint_pipeline__recheck_delay_ms=0, hint_pipeline__pixel_diff_threshold=0.004,
+                   draw__pixel_diff_threshold=0.002, logging__runs_dir=str(tmp_path))
+    events = []
+    runner = HintPipelineRunner(cfg, planner=_FakePlanner(plan=plan), executor=_FakeExecutor(),
+                                safety=_FakeSafety(), on_event=lambda k, d: events.append((k, d)),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=lambda cfg, phase: _screen_obs(img0 if phase == "initial" else img1,
+                                                                         phase=phase))
+    result = runner.run("画一条线")
+    assert result.status == "SUCCESS"
+    # no speculative calls for draw: both predictor calls are live (draw hint + fresh post-draw completion)
+    assert len(predictor.calls) == 2 and all(not c.get("speculative") for c in predictor.calls)
+    assert runner.timings.get("prefetch_calls", 0) == 0
+    notes = "\n".join(str(d.get("text", "")) for k, d in events if k == "note")
+    assert "跳过超前预测" in notes
+
+
+def test_max_hints_still_runs_final_completion_check_on_latest_screenshot(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((200, 150, 260, 210), fill=(0, 0, 0))
+    plan = Plan(goal="点击", steps=[PlanStep(1, "点击按钮", action_hint="click")], done_rule={})
+    hint = {"action": "click", "target": "按钮", "confidence": 0.9}
+
+    def build(final_complete: bool):
+        predictor = _FakePredictor([
+            {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+             "reason": "点击", "hint": hint},
+            {"ok": True, "step_index": 1, "task_complete": final_complete, "needs_replan": False, "prev_step_ok": True,
+             "reason": "最终完成检查", "hint": None},
+        ])
+        execution = _FakeExecution([{"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+                                     "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}])
+        cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__direct_first_step=False,
+                       hint_pipeline__speculative_prefetch=False, hint_pipeline__max_attempts=1,
+                       hint_pipeline__max_hints=1, hint_pipeline__settle_ms=0,
+                       hint_pipeline__recheck_delay_ms=0, hint_pipeline__pixel_diff_threshold=0.004,
+                       logging__runs_dir=str(tmp_path))
+        events = []
+        runner = HintPipelineRunner(cfg, planner=_FakePlanner(plan=plan), executor=_FakeExecutor(),
+                                    safety=_FakeSafety(), on_event=lambda k, d: events.append((k, d)),
+                                    runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                    capture_fn=lambda cfg, phase: _screen_obs(
+                                        img0 if phase == "initial" else img1, phase=phase))
+        return runner.run("点击"), predictor, events
+
+    result, predictor, events = build(True)
+    assert result.status == "SUCCESS" and result.done_source == "predictor"
+    assert len(predictor.calls) == 2  # live hint + final completion check after max_hints reached
+    notes = "\n".join(str(d.get("text", "")) for k, d in events if k == "note")
+    assert "最后一次完成检查" in notes
+
+    result2, predictor2, events2 = build(False)
+    assert result2.status == "FAILED" and result2.attribution == "TIMEOUT"
+    assert len(predictor2.calls) == 2
+
+
+def test_predictor_corrective_hint_after_plan_exhausted_executes_instead_of_replan_fail(tmp_path):
+    img0 = make_image(color=(255, 255, 255), size=(500, 500))
+    img1 = img0.copy()
+    ImageDraw.Draw(img1).rectangle((180, 180, 210, 210), fill=(0, 0, 0))
+    img2 = img1.copy()
+    ImageDraw.Draw(img2).rectangle((220, 220, 255, 255), fill=(0, 0, 0))
+    frames = [img0, img1, img2]
+
+    def fake_capture(cfg, phase):
+        idx = 0 if phase == "initial" else min(len(frames) - 1, 1 + sum(1 for _ in range(0)))
+        # deterministic sequence: initial -> img0, first after -> img1, second after -> img2
+        if phase == "initial":
+            return _screen_obs(img0, phase=phase)
+        n = fake_capture.n = getattr(fake_capture, "n", 0) + 1
+        return _screen_obs(frames[min(n, 2)], phase=phase)
+
+    plan = Plan(goal="点击", steps=[PlanStep(1, "点击按钮", action_hint="click")], done_rule={})
+    planner = _FakePlanner(plan=plan)
+    predictor = _FakePredictor([
+        {"ok": True, "step_index": 0, "task_complete": False, "needs_replan": False, "prev_step_ok": None,
+         "reason": "点击", "hint": {"action": "click", "target": "按钮", "confidence": 0.9}},
+        {"ok": True, "step_index": 1, "task_complete": False, "needs_replan": False, "prev_step_ok": True,
+         "reason": "结果不对，需要补救", "hint": {"action": "click", "target": "补救按钮", "confidence": 0.8}},
+        {"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False, "prev_step_ok": True,
+         "reason": "完成", "hint": None},
+    ])
+    click_reply = {"ok": True, "status": "action", "action": "click", "point_norm": [420.0, 420.0],
+                   "bbox_norm": [360.0, 360.0, 120.0, 120.0], "confidence": 0.9}
+    execution = _FakeExecution([dict(click_reply), dict(click_reply)])
+    executor = _FakeExecutor()
+    cfg = make_cfg(hint_pipeline__enabled=True, hint_pipeline__direct_first_step=False,
+                   hint_pipeline__speculative_prefetch=False, hint_pipeline__max_attempts=1,
+                   hint_pipeline__max_hints=5, hint_pipeline__settle_ms=0,
+                   hint_pipeline__recheck_delay_ms=0, hint_pipeline__pixel_diff_threshold=0.004,
+                   logging__runs_dir=str(tmp_path))
+    runner = HintPipelineRunner(cfg, planner=planner, executor=executor, safety=_FakeSafety(),
+                                runs_dir=str(tmp_path), predictor_client=predictor, execution_client=execution,
+                                capture_fn=fake_capture)
+    result = runner.run("点击")
+    assert result.status == "SUCCESS"
+    assert planner.replan_calls == []  # corrective hint executed without replanning
+    assert len(executor.clicks) == 2
+    assert execution.calls[1]["hint"]["target"] == "补救按钮"

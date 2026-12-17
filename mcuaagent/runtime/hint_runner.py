@@ -173,6 +173,51 @@ def _hist_entry(rec: dict) -> dict:
     }
 
 
+def _stroke_polylines_global(canvas_norm, strokes, frame) -> list[list[tuple[float, float]]]:
+    """Recompute the global screen-space polylines the local executor draws for a draw action.
+
+    Used by pixel verification to check that ink actually appeared along the intended stroke path (a thin
+    2px stroke changes far less of the canvas ROI than a normal click, while an unrelated toolbar/caret
+    change can flip a whole-ROI diff without the stroke being drawn at all).
+    """
+    if frame is None or getattr(frame, "w", 0) <= 1 or getattr(frame, "h", 0) <= 1:
+        return []
+    try:
+        x0, y0, x1, y1 = [float(v) for v in (canvas_norm or [])][:4]
+    except Exception:
+        return []
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    x0, x1 = max(0.0, min(1000.0, x0)), max(0.0, min(1000.0, x1))
+    y0, y1 = max(0.0, min(1000.0, y0)), max(0.0, min(1000.0, y1))
+    if x1 - x0 < 5 or y1 - y0 < 5:
+        return []
+    cx0, cy0 = frame.x + x0 / 1000.0 * frame.w, frame.y + y0 / 1000.0 * frame.h
+    cw, ch = (x1 - x0) / 1000.0 * frame.w, (y1 - y0) / 1000.0 * frame.h
+    out: list[list[tuple[float, float]]] = []
+    for st in (strokes or []):
+        if not isinstance(st, dict):
+            continue
+        pts: list[tuple[float, float]] = []
+        for p in (st.get("points") or []):
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                continue
+            try:
+                lx, ly = float(p[0]), float(p[1])
+            except (TypeError, ValueError):
+                continue
+            lx, ly = max(0.0, min(1000.0, lx)), max(0.0, min(1000.0, ly))
+            pts.append((cx0 + lx / 1000.0 * cw, cy0 + ly / 1000.0 * ch))
+        if len(pts) < 2:
+            continue
+        if st.get("closed") and pts[0] != pts[-1]:
+            pts.append(pts[0])
+        out.append(pts)
+    return out
+
+
 class HintPipelineRunner:
     """Async local Executor loop + Predictor API + separate 执行 API; planner called only start/replan."""
 
@@ -676,6 +721,10 @@ class HintPipelineRunner:
             except Exception:
                 pass
             meta["canvas_norm"] = list(canvas) if isinstance(canvas, (list, tuple)) else canvas
+            try:
+                meta["draw_path"] = _stroke_polylines_global(canvas, strokes, obs.frame_bounds())
+            except Exception:
+                meta["draw_path"] = []
             act = await asyncio.to_thread(
                 self.executor.draw_strokes, strokes, obs, canvas, step=exec_step, plan=plan,
                 duration_s=step.draw_duration_s, speed=step.draw_speed,
@@ -684,8 +733,93 @@ class HintPipelineRunner:
             return act, sub, meta
         return ActionResult(type=action, result="failed", error=f"hint_pipeline 暂不支持动作 {action}（请 replan）", latency_ms=1), sub, meta
 
+    def _draw_stroke_diff(self, before: Observation, after: Observation, draw_path) -> tuple[bool, float, float]:
+        """Detect whether new ink pixels appeared along the intended draw stroke path.
+
+        A thin mouse-drawn line changes only ~0.05–0.2% of a large canvas ROI (below the old 0.2% ROI
+        threshold, causing successful tiny strokes to be retried forever), while an unrelated toolbar/caret
+        change can make the ROI diff large even when the stroke was not drawn at all. Sampling small patches
+        around the planned polyline (in full-resolution screenshot pixels) is both more sensitive and safer.
+        Returns (changed, changed_fraction, ratio_inside_path_bbox).
+        """
+        b_img, a_img = before.screenshot, after.screenshot
+        if b_img is None or a_img is None or b_img.size != a_img.size:
+            return False, 0.0, 0.0
+        frame = before.frame_bounds()
+        if frame is None or frame.w <= 1 or frame.h <= 1:
+            return False, 0.0, 0.0
+        w, h = b_img.size
+        sx, sy = float(w) / float(frame.w), float(h) / float(frame.h)
+        samples: list[tuple[float, float]] = []
+        for poly in (draw_path or []):
+            if not isinstance(poly, (list, tuple)) or len(poly) < 2:
+                continue
+            for i, p in enumerate(poly):
+                try:
+                    gx, gy = float(p[0]), float(p[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                samples.append((gx, gy))
+                if i + 1 < len(poly):
+                    try:
+                        nx, ny = float(poly[i + 1][0]), float(poly[i + 1][1])
+                        samples.append(((gx + nx) / 2.0, (gy + ny) / 2.0))
+                    except (TypeError, ValueError, IndexError):
+                        pass
+        if not samples:
+            return False, 0.0, 0.0
+        if len(samples) > 80:
+            stride = len(samples) / 80.0
+            samples = [samples[min(len(samples) - 1, int(i * stride))] for i in range(80)]
+        try:
+            b_rgb = b_img.convert("RGB")
+            a_rgb = a_img.convert("RGB")
+            bp, ap = b_rgb.load(), a_rgb.load()
+        except Exception:
+            return False, 0.0, 0.0
+        rad = max(3, int(round(6.0 * max(sx, sy))))  # ~6pt tolerance around the intended path
+        stride = 2 if rad > 8 else 1
+        changed = total = 0
+        xs_px: list[int] = []
+        ys_px: list[int] = []
+        for gx, gy in samples:
+            cx = int(round((gx - frame.x) * sx))
+            cy = int(round((gy - frame.y) * sy))
+            if cx < -rad or cy < -rad or cx > w + rad or cy > h + rad:
+                continue
+            xs_px.append(cx)
+            ys_px.append(cy)
+            total += 1
+            x0, x1 = max(0, cx - rad), min(w, cx + rad + 1)
+            y0, y1 = max(0, cy - rad), min(h, cy + rad + 1)
+            hit = False
+            for yy in range(y0, y1, stride):
+                for xx in range(x0, x1, stride):
+                    rb, gb, bb = bp[xx, yy]
+                    ra, ga, ba = ap[xx, yy]
+                    if abs(rb - ra) > 24 or abs(gb - ga) > 24 or abs(bb - ba) > 24:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                changed += 1
+        frac = (changed / float(total)) if total else 0.0
+        ratio = 0.0
+        if xs_px and ys_px:
+            pad = rad + 2
+            bx0, by0 = max(0, min(xs_px) - pad), max(0, min(ys_px) - pad)
+            bx1, by1 = min(w, max(xs_px) + pad + 1), min(h, max(ys_px) + pad + 1)
+            bw, bh = bx1 - bx0, by1 - by0
+            if bw >= 2 and bh >= 2:
+                bbox_norm = [bx0 / w * 1000.0, by0 / h * 1000.0, bw / w * 1000.0, bh / h * 1000.0]
+                ratio = region_diff_ratio(b_img, a_img, bbox_norm=bbox_norm, margin_norm=0.0,
+                                          analysis_width=max(w, 720), pixel_threshold=22)
+        ok = (frac >= 0.40 and changed >= 2) or ratio > self.draw_pixel_diff_threshold
+        return ok, frac, ratio
+
     def _verify_change(self, before: Observation, after: Observation, *, point_norm, roi_norm, action_type: str,
-                       expected_app: str = "") -> dict:
+                       expected_app: str = "", draw_path=None) -> dict:
         """Single-step success = screenshot comparison shows change (ROI around target + window/app/title change)."""
         t0 = time.perf_counter()
         threshold = (min(self.pixel_diff_threshold, self.draw_pixel_diff_threshold)
@@ -718,19 +852,42 @@ class HintPipelineRunner:
         if before.screenshot.size != after.screenshot.size:
             out.update(status="CHANGED", window_changed=True, reason="screenshot_size_changed")
         if out["status"] != "CHANGED":
-            ratio = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=roi_norm,
-                                      margin_norm=self.roi_margin_norm, analysis_width=self.analysis_width)
-            out["ratio"] = round(ratio, 5)
-            if ratio > threshold:
-                out["status"] = "CHANGED"
+            if action_type == "draw":
+                if draw_path:
+                    ok_draw, frac, path_ratio = self._draw_stroke_diff(before, after, draw_path)
+                    out["draw_path_fraction"] = round(frac, 3)
+                    out["draw_path_ratio"] = round(path_ratio, 5)
+                    roi_ratio = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=roi_norm,
+                                                  margin_norm=self.roi_margin_norm, analysis_width=self.analysis_width)
+                    out["roi_ratio"] = round(roi_ratio, 5)
+                    if ok_draw:
+                        out.update(status="CHANGED", ratio=round(max(path_ratio, frac), 5),
+                                   reason="draw_stroke_pixels_changed")
+                    else:
+                        out["ratio"] = round(path_ratio, 5)
+                else:
+                    # No stroke geometry available: use full-res canvas ROI only; never count a whole-frame
+                    # toolbar/caret change as ink (draw failures often hide/show the markup toolbar).
+                    ratio = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=roi_norm,
+                                              margin_norm=self.roi_margin_norm,
+                                              analysis_width=max(before.screenshot.width, 720))
+                    out["ratio"] = round(ratio, 5)
+                    if ratio > threshold:
+                        out.update(status="CHANGED", reason="draw_roi_diff")
             else:
-                # Fallback: a dialog/menu may open outside the clicked ROI; check the whole frame for a
-                # substantial visual change (threshold filters out menu-bar clock / caret noise).
-                full = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=None,
-                                         margin_norm=0.0, analysis_width=self.analysis_width)
-                out["full_frame_ratio"] = round(full, 5)
-                if full > threshold:
-                    out.update(status="CHANGED", ratio=round(full, 5), reason="full_frame_diff")
+                ratio = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=roi_norm,
+                                          margin_norm=self.roi_margin_norm, analysis_width=self.analysis_width)
+                out["ratio"] = round(ratio, 5)
+                if ratio > threshold:
+                    out["status"] = "CHANGED"
+                else:
+                    # Fallback: a dialog/menu may open outside the clicked ROI; check the whole frame for a
+                    # substantial visual change (threshold filters out menu-bar clock / caret noise).
+                    full = region_diff_ratio(before.screenshot, after.screenshot, bbox_norm=None,
+                                             margin_norm=0.0, analysis_width=self.analysis_width)
+                    out["full_frame_ratio"] = round(full, 5)
+                    if full > threshold:
+                        out.update(status="CHANGED", ratio=round(full, 5), reason="full_frame_diff")
         if expected_app and out.get("status") == "CHANGED":
             try:
                 ok = mac_apps.frontmost_matches(self.cfg, expected_app,
@@ -757,7 +914,8 @@ class HintPipelineRunner:
         }
 
     async def _predict(self, *, task: str, plan: Plan, cursor: int, executed: list[dict], obs: Observation,
-                       previous_failure: Optional[dict], step_no: int) -> dict:
+                       previous_failure: Optional[dict], step_no: int,
+                       trace_name: Optional[str] = None) -> dict:
         t0 = time.perf_counter()
         try:
             resp = await self._predictor.predict(
@@ -769,7 +927,7 @@ class HintPipelineRunner:
         self.timings["predictor_ms"] += int((time.perf_counter() - t0) * 1000)
         self.timings["predictor_calls"] += 1
         if self.trace is not None:
-            self.trace.save_json(f"step_{step_no:03d}_predictor.json", resp)
+            self.trace.save_json(trace_name or f"step_{step_no:03d}_predictor.json", resp)
         return resp
 
     # ------------------------------------------------------------------ async main loop
@@ -857,9 +1015,6 @@ class HintPipelineRunner:
             while True:
                 if self._stop():
                     return self._finish(result, "ABORTED", detail="用户停止", reason="stopped by user", attribution="ABORTED", hints_used=hints_used)
-                if hints_used >= self.max_hints:
-                    return self._finish(result, "FAILED", detail="超过最大 hint 数", reason=f"hints_used {hints_used} >= max_hints={self.max_hints}",
-                                        attribution="TIMEOUT", hints_used=hints_used)
                 if spec_complete_candidate and self.rule_engine is not None and (plan.done_rule or {}):
                     spec_complete_candidate = False
                     try:
@@ -880,6 +1035,40 @@ class HintPipelineRunner:
                                                 hints_used=hints_used, done_source="done_rule_fast")
                         self._note("  [done_rule] 快速完成校验未通过，回退到真实截图询问 Predictor")
                 spec_complete_candidate = False
+                if hints_used >= self.max_hints:
+                    # Max hints already executed: the last action may have just completed the task, so give the
+                    # Predictor one final completion check on the freshest real screenshot before TIMEOUT.
+                    final_pred = await self._predict(
+                        task=task, plan=plan, cursor=cursor, executed=executed, obs=last_obs,
+                        previous_failure=previous_failure, step_no=step_no,
+                        trace_name=f"step_{step_no:03d}_final_predictor.json",
+                    )
+                    self._note(f"  [predictor] 达到 max_hints={self.max_hints}，做最后一次完成检查：task_complete={final_pred.get('task_complete')} "
+                               f"reason={str(final_pred.get('reason') or '')[:90]}")
+                    if final_pred.get("ok") and final_pred.get("task_complete"):
+                        ok_final = True
+                        if self.rule_engine is not None and (plan.done_rule or {}):
+                            try:
+                                checks = [c for c in RuleEngine.extract_checks(plan.done_rule or {})
+                                          if str(c.get("type", "")) in EXPLICIT_CHECK_TYPES]
+                            except Exception:
+                                checks = []
+                            if checks:
+                                try:
+                                    ok_final = bool(await asyncio.to_thread(self.rule_engine.rule_done, plan, last_obs))
+                                except Exception:
+                                    ok_final = True
+                                if ok_final:
+                                    self._note("  [done_rule] task_complete 通过本地完成条件校验")
+                                else:
+                                    self._note("  [done_rule] 最终 task_complete 被拒绝：完成条件尚未满足")
+                        if ok_final:
+                            return self._finish(result, "SUCCESS", detail="任务完成（Predictor 判定）",
+                                                reason=f"task_complete: {str(final_pred.get('reason') or '')[:160]}",
+                                                hints_used=hints_used, done_source="predictor")
+                    return self._finish(result, "FAILED", detail="超过最大 hint 数",
+                                        reason=f"hints_used {hints_used} >= max_hints={self.max_hints}",
+                                        attribution="TIMEOUT", hints_used=hints_used)
                 # ---- Predictor API (async): sees goal + plan + executed + latest screenshot
                 if direct_first_pred is not None:
                     pred = direct_first_pred
@@ -972,14 +1161,23 @@ class HintPipelineRunner:
                 if not plan.steps:
                     return self._finish(result, "FAILED", detail="计划为空", reason="当前计划没有子目标", attribution="PLAN_WRONG", hints_used=hints_used)
                 if step_index >= len(plan.steps):
-                    # plan steps all executed but Predictor didn't mark task_complete -> ask Planner to repair plan
-                    self.timings["replans"] += 1
-                    why = f"计划步骤已全部执行（step_index={step_index}/{len(plan.steps)}），但任务尚未完成：{pred.get('reason') or ''}"
-                    new_plan = await self._replan(plan, task, last_obs, executed, why)
-                    if new_plan is None:
-                        return self._finish(result, "FAILED", detail="计划已执行完但未完成", reason=why, attribution="VERIFY_WRONG", hints_used=hints_used)
-                    plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
-                    continue
+                    h_act = normalize_action((hint or {}).get("action"), "") if isinstance(hint, dict) else ""
+                    if h_act and h_act != "wait":
+                        # All planned steps are done, but Predictor still gives a concrete corrective hint
+                        # (e.g. the drawn shape is the wrong color -> re-open the color palette). Execute the
+                        # hint in the context of the last plan step instead of replan-looping on the same plan.
+                        step_index = len(plan.steps) - 1
+                        self._note(f"  [hint] 计划步骤已执行完，但 Predictor 给出补救 hint（{h_act} "
+                                   f"{str(hint.get('target') or '')[:40]}）→ 在最后一步上下文继续执行")
+                    else:
+                        # plan steps all executed but Predictor didn't mark task_complete -> ask Planner to repair plan
+                        self.timings["replans"] += 1
+                        why = f"计划步骤已全部执行（step_index={step_index}/{len(plan.steps)}），但任务尚未完成：{pred.get('reason') or ''}"
+                        new_plan = await self._replan(plan, task, last_obs, executed, why)
+                        if new_plan is None:
+                            return self._finish(result, "FAILED", detail="计划已执行完但未完成", reason=why, attribution="VERIFY_WRONG", hints_used=hints_used)
+                        plan = new_plan; cursor = 0; previous_failure = None; failure_counts.clear()
+                        continue
                 cursor = step_index
                 plan.cursor = cursor
                 step = plan.steps[cursor]
@@ -1008,9 +1206,13 @@ class HintPipelineRunner:
                     continue
 
                 # start speculative Predictor call for the NEXT hint before calling 执行 API / local action
-                if self.spec_prefetch:
+                # (draw changes the visual result itself, so the next Predictor must see the post-draw screenshot
+                #  rather than reason from the stale pre-draw frame: skip prefetch for draw)
+                if self.spec_prefetch and action != "draw":
                     self._start_prefetch(task=task, plan=plan, cursor=cursor, executed=executed, hint=hint,
                                          obs=last_obs, step_no=step_no)
+                elif self.spec_prefetch and action == "draw":
+                    self._note("  [spec] draw 结果强依赖新画面，跳过超前预测（画完后用最新截图同步问 Predictor）")
 
                 # ---- Executor loop for this hint: async 执行 API calls + local action + pixel-diff verify
                 hint_attempts: list[dict] = []
@@ -1120,7 +1322,7 @@ class HintPipelineRunner:
                     expected_app = meta.get("expected_app", "")
                     verify = self._verify_change(before_obs, after_obs, point_norm=meta.get("point_norm"),
                                                  roi_norm=meta.get("roi_norm"), action_type=final_act.type,
-                                                 expected_app=expected_app)
+                                                 expected_app=expected_app, draw_path=meta.get("draw_path"))
                     verify["delayed_recheck"] = False
                     if final_act.result == "ok" and verify.get("status") == "UNCHANGED":
                         # Navigation/page loads can take several seconds on slow networks: poll more than once
@@ -1137,7 +1339,7 @@ class HintPipelineRunner:
                             current_obs = after2
                             verify2 = self._verify_change(before_obs, after2, point_norm=meta.get("point_norm"),
                                                           roi_norm=meta.get("roi_norm"), action_type=final_act.type,
-                                                          expected_app=expected_app)
+                                                          expected_app=expected_app, draw_path=meta.get("draw_path"))
                             verify2["delayed_recheck"] = True
                             if verify2.get("status") == "CHANGED":
                                 after_obs = after2
@@ -1179,6 +1381,13 @@ class HintPipelineRunner:
                     pf_task, pf_meta = self._prefetch_task, self._prefetch_meta
                     self._prefetch_task = None
                     self._prefetch_meta = None
+                    if action == "draw" and pf_task is not None:
+                        # A draw's visual outcome must be inspected from the fresh screenshot; a prediction made
+                        # from the pre-draw frame is stale and would replay the same drawing hint forever.
+                        await self._cancel_task(pf_task)
+                        pf_task, pf_meta = None, None
+                        self.timings["prefetch_misses"] += 1
+                        self._note("  [spec] draw 后画面已变化，丢弃旧截图超前预测，改用真实截图同步问 Predictor")
                     if pf_task is not None and pf_meta is not None:
                         same_plan = (pf_meta.get("plan_sig") == _plan_signature(plan) and
                                      int(pf_meta.get("cursor", -1)) == int(cursor) and
@@ -1223,6 +1432,12 @@ class HintPipelineRunner:
                     continue
                 # failure branch: cancel the success-assumption prefetch, keep failure-assumption prefetch
                 await self._cancel_prefetch("success")
+                if action == "draw" and self._fail_prefetch_task is not None:
+                    # A failed draw may have changed the app state (e.g. exited drawing mode / showed caret), so
+                    # the stale pre-action failure prediction is unreliable; ask Predictor on the fresh frame.
+                    await self._cancel_prefetch("failure")
+                    self.timings["fail_prefetch_misses"] += 1
+                    self._note("  [spec] draw 未生效后画面可能已变化，丢弃旧截图失败分支预测，改用最新截图同步问 Predictor")
                 # failed after all attempts -> ask Predictor again (new hint), force replan on repeated identical failures
                 hr = {"step_id": cursor + 1, "instruction": step.instruction, "hint": hint,
                       "attempts": hint_attempts, "verify": "UNCHANGED", "note": "image did not change after attempts"}
@@ -1231,8 +1446,17 @@ class HintPipelineRunner:
                     last_obs = last_after
                 sig = f"{cursor}|{action}|{hint.get('target', '')}|{hint.get('keys', '')}"
                 failure_counts[sig] = failure_counts.get(sig, 0) + 1
+                pf_reason = "截图对比无变化 / 动作失败，hint 未生效"
+                if action == "draw":
+                    pf_reason = (
+                        "draw 后沿笔画路径没有检测到新墨迹（绘图未生效）。常见原因：已退出绘图模式"
+                        "（底部标记/绘图工具栏消失、正文出现文本光标）或笔画起点落在绘图区域外。"
+                        "下一步先看截图是否仍在绘图模式；若工具栏消失，先点击工具栏中的标记/绘图按钮"
+                        "（圆圈内笔尖图标）重新进入，再给 draw；若仍在绘图模式，换一块画布空白区域并"
+                        "确保笔画起点和整条路径都落在画布内（不要越过标题/工具栏/现有绘图对象上边界）。"
+                    )
                 previous_failure = {"step_index": cursor, "hint": hint, "attempts": hint_attempts[-2:],
-                                    "reason": "截图对比无变化 / 动作失败，hint 未生效"}
+                                    "reason": pf_reason}
                 step_no += 1
                 if failure_counts[sig] >= 3:
                     await self._cancel_prefetch("failure")
