@@ -607,7 +607,8 @@ class HintPipelineRunner:
             "target": hint.get("target", ""), "text": hint.get("text", ""), "keys": hint.get("keys", ""),
             "result": run_act.result, "error": run_act.error or "",
             "verify": verify,
-            "execution_api": {k: (exec_res or {}).get(k) for k in ("status", "confidence", "reason", "bbox_norm")},
+            "execution_api": {k: (exec_res or {}).get(k) for k in
+                              ("status", "confidence", "reason", "bbox_norm", "grid_chain", "grid_used", "grid_refined")},
         }
 
     async def _predict(self, *, task: str, plan: Plan, cursor: int, executed: list[dict], obs: Observation,
@@ -855,7 +856,8 @@ class HintPipelineRunner:
                     if action in NEED_POINT_ACTIONS:
                         t_e = time.perf_counter()
                         try:
-                            exec_res = await self._execution.execute(hint, self._image_url(before_obs), list(hint_attempts))
+                            exec_res = await self._execution.execute(hint, self._image_url(before_obs), list(hint_attempts),
+                                                                     image_pil=before_obs.screenshot)
                         except Exception as e:
                             exec_res = {"ok": False, "status": "failed", "error": f"{type(e).__name__}: {e}", "reason": str(e)[:200]}
                         self.timings["execution_ms"] += int((time.perf_counter() - t_e) * 1000)
@@ -864,7 +866,8 @@ class HintPipelineRunner:
                             self.trace.save_json(f"step_{step_no:03d}_try{attempt}_execution.json", exec_res)
                         self._note(f"  [执行 API] attempt={attempt} status={exec_res.get('status')} action={exec_res.get('action')} "
                                    f"point={exec_res.get('point_norm')} bbox={exec_res.get('bbox_norm')} conf={float(exec_res.get('confidence') or 0):.2f} "
-                                   f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:70]}")
+                                   + (f"grid={exec_res.get('grid_chain')}{'(精修)' if exec_res.get('grid_refined') else '(格子中心)'} " if exec_res.get("grid_used") else "")
+                                   + f"reason={str(exec_res.get('reason') or exec_res.get('error') or '')[:70]}")
                         if not exec_res.get("ok"):
                             hint_attempts.append({"attempt": attempt, "status": "FAILED", "action": action,
                                                   "verify": {"status": "UNKNOWN"}, "error": str(exec_res.get("reason") or exec_res.get("error") or "")[:160],

@@ -4,8 +4,10 @@ Three separated roles:
   - Planner API (existing LLMPlanner; start / replan only)
   - Predictor API (`PredictorAPIClient`): goal + plan + executed + screenshot -> structured hint TEXT only
     (never coordinates) + step_index/task_complete/needs_replan/prev_step_ok
-  - 执行 API (`ExecutionAPIClient`): only hint + one screenshot (+ brief previous attempts) -> action + norm1000 point
-    (no task/plan/history; used for pure coordinate clicks; separate endpoint/model & async HTTP client)
+  - 执行 API (`ExecutionAPIClient`): only hint + one screenshot (+ brief previous attempts) -> action + location;
+    default mode is MATRIX/grid localization (L1 coarse grid cell -> L2 zoomed crop sub-cell, optional local point
+    refinement) instead of raw full-screen coordinate guessing; falls back to norm1000 point mode when grid disabled
+    (no task/plan/history; separate endpoint/model & async HTTP client)
 
 Both clients are async (`httpx.AsyncClient`) with independent endpoints/models/keys (`hint_pipeline.predictor.*`,
 `hint_pipeline.execution.*`; empty falls back to `llm.*`). No control tree / OCR / candidate list is sent.
@@ -18,8 +20,14 @@ import time
 from typing import Any, Optional
 
 import httpx
+from PIL import Image
 
+from ..mac.capture import data_url_from_pil
 from .client_2b import _maybe_json
+from .grid import (
+    cell_bbox_norm, crop_px, expand_rect_fractions, fit_long_side, grid_ids, grid_index,
+    parse_grid_spec, render_choice_grid,
+)
 
 ACTION_ALIASES = {
     "left_click": "click", "mouse_click": "click", "tap": "click",
@@ -51,6 +59,20 @@ def _clamp(v: Any, lo: float = 0.0, hi: float = 1000.0) -> float:
         return max(lo, min(hi, float(v)))
     except (TypeError, ValueError):
         return lo
+
+
+def _as_bool(v: Any, default: bool = False) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off", ""):
+            return False
+    if v is None:
+        return default
+    return bool(v)
 
 
 def _opt01(v: Any, default: float = 0.5) -> float:
@@ -288,8 +310,23 @@ def parse_predictor_reply(data: Any, *, n_steps: int, fallback_cursor: int = 0) 
 class ExecutionAPIClient(_AsyncRoleClient):
     def __init__(self, cfg, *, transport: Optional[httpx.AsyncBaseTransport] = None):
         super().__init__(cfg, "hint_pipeline.execution", transport=transport)
+        get = cfg.get if hasattr(cfg, "get") else (lambda k, d=None: d)
+        self.grid_enabled = _as_bool(get("hint_pipeline.grid.enabled", False), False)
+        self.grid_l1_rows, self.grid_l1_cols = parse_grid_spec(get("hint_pipeline.grid.l1_grid", 8), 8, 144)
+        self.grid_l2_rows, self.grid_l2_cols = parse_grid_spec(get("hint_pipeline.grid.l2_grid", 12), 12, 144)
+        self.grid_l1_max_side = int(get("hint_pipeline.grid.l1_max_side", 1600) or 1600)
+        self.grid_l2_max_side = int(get("hint_pipeline.grid.l2_max_side", 1400) or 1400)
+        self.grid_pad_ratio = max(0.0, min(0.8, float(get("hint_pipeline.grid.l2_pad_ratio", 0.25) or 0.25)))
+        self.grid_refine_point = _as_bool(get("hint_pipeline.grid.refine_point", True), True)
 
-    async def execute(self, hint: dict, image_data_url: str, previous_attempts: Optional[list[dict]] = None) -> dict:
+    async def execute(self, hint: dict, image_data_url: str, previous_attempts: Optional[list[dict]] = None,
+                      *, image_pil: Optional[Image.Image] = None) -> dict:
+        if self.grid_enabled and image_pil is not None:
+            return await self._execute_grid(hint, image_pil, previous_attempts)
+        return await self._execute_point(hint, image_data_url, previous_attempts)
+
+    async def _execute_point(self, hint: dict, image_data_url: str,
+                             previous_attempts: Optional[list[dict]] = None) -> dict:
         h = hint or {}
         lines = [
             "动作提示 hint（JSON）：" + json.dumps(h, ensure_ascii=False)[:1500],
@@ -310,6 +347,172 @@ class ExecutionAPIClient(_AsyncRoleClient):
         system = "你是 MCUAAgent 的执行 API（纯视觉定位/动作执行器）。只看 hint + 一张当前截图（+简短尝试记录），只输出 JSON。"
         data = await self._chat_json(system, "\n".join(lines), image_data_url, max_tokens=self.max_tokens)
         return parse_execution_reply(data, hint=h)
+
+    async def _execute_grid(self, hint: dict, image_pil: Image.Image,
+                            previous_attempts: Optional[list[dict]] = None) -> dict:
+        """Coarse-to-fine MATRIX localization: overlay labeled grid cells, let model choose cells instead of
+        raw coordinates (DeepSeek is much more accurate at picking a labeled cell than estimating pixels).
+
+        L1: full screenshot with R1×C1 labeled cells (g1_xx) -> grid_cell.
+        L2: crop around chosen L1 cell (+padding), upscale, overlay R2×C2 labeled sub-cells (g2_xx) ->
+            grid_cell (+ optional point_norm inside the zoomed crop). The click point defaults to the chosen
+            L2 cell center; if refine_point is on and the model gives a point inside/near that cell we use it.
+        """
+        h = hint or {}
+        orig = image_pil.convert("RGB")
+        orig_w, orig_h = orig.size
+        if orig_w < 2 or orig_h < 2:
+            return {"ok": False, "status": "failed", "action": normalize_action(h.get("action"), "click"),
+                    "error": "截图尺寸无效", "reason": "截图尺寸无效", "grid_used": True}
+        try:
+            attempts_txt = json.dumps((previous_attempts or [])[-2:], ensure_ascii=False)[:1200]
+            base_lines = [
+                "动作提示 hint（JSON）：" + json.dumps(h, ensure_ascii=False)[:1500],
+                "上一两次尝试记录（若无则为空）：" + attempts_txt,
+                "你只负责在当前截图中定位 hint 描述的可操作目标；只需从叠加了编号的矩阵网格中选格，不要输出像素坐标。",
+            ]
+            # ---------------- L1 coarse grid
+            l1_base = fit_long_side(orig, self.grid_l1_max_side, allow_upscale=False)
+            l1_img = render_choice_grid(l1_base, self.grid_l1_rows, self.grid_l1_cols, "g1", level="L1")
+            ids1 = grid_ids(self.grid_l1_rows, self.grid_l1_cols, "g1")
+            rows1, cols1 = self.grid_l1_rows, self.grid_l1_cols
+            lines1 = base_lines + [
+                f"图片是当前屏幕整屏截图，已叠加 {rows1} 行 {cols1} 列粗网格，每格左上角标注编号 g1_00…"
+                f"（编号 = 行号×{cols1} + 列号，行号/列号从 0 开始；例如第 2 行第 3 列是 g1_{1 * cols1 + 2:02d}）。",
+                "规则：\n"
+                "- 选择 hint 目标真正可点击控件/输入框/图标/选项所在的格子；如果文字只是展示文本，选它旁边或下方实际控件；\n"
+                "- 找不到目标 status=not_found；多个相似无法确定 status=ambiguous；不要瞎选；\n"
+                "- status=action 时 grid_cell 必填（如 g1_23）；不要输出 point/坐标；\n"
+                "- 只输出 JSON：{\"status\":\"action|not_found|ambiguous|failed\",\"action\":\"...\","
+                "\"grid_cell\":\"g1_xx\",\"confidence\":0.0到1.0,\"reason\":\"简短原因\"}",
+            ]
+            system = "你是 MCUAAgent 的执行 API（矩阵网格定位器）。只看 hint + 一张标注了编号网格的截图，选包含目标的格子，只输出 JSON。"
+            data1 = await self._chat_json(system, "\n".join(lines1), data_url_from_pil(l1_img), max_tokens=self.max_tokens)
+            r1 = parse_grid_choice_reply(data1, hint=h, valid_ids=ids1)
+            if not r1["ok"]:
+                return {"ok": False, "status": r1["status"], "action": r1["action"], "confidence": r1["confidence"],
+                        "reason": r1["reason"][:240], "target_found": False, "grid_used": True,
+                        "grid_chain": r1["grid_cell"] or "", "raw": {"L1": data1}}
+            cell1 = r1["grid_cell"]
+            idx1 = grid_index(cell1)
+            rr1, cc1 = divmod(idx1, cols1)
+            fx0, fy0 = cc1 / cols1, rr1 / rows1
+            fw, fh = 1.0 / cols1, 1.0 / rows1
+            rect2 = expand_rect_fractions(fx0, fy0, fw, fh, self.grid_pad_ratio, orig_w, orig_h)
+            x0, y0, x1, y1 = rect2
+            crop2 = crop_px(orig, rect2)
+            l2_base = fit_long_side(crop2, self.grid_l2_max_side, allow_upscale=True)
+            l2_img = render_choice_grid(l2_base, self.grid_l2_rows, self.grid_l2_cols, "g2", level="L2")
+            ids2 = grid_ids(self.grid_l2_rows, self.grid_l2_cols, "g2")
+            rows2, cols2 = self.grid_l2_rows, self.grid_l2_cols
+            lines2 = base_lines + [
+                f"这是同一个任务/同一个 hint 的局部放大图（不是新任务）：它从整屏粗网格 {cell1} 区域裁出，"
+                f"并向外多保留 {round(self.grid_pad_ratio * 100)}% 余量后放大到长边约 {max(l2_img.size)}px。",
+                f"图上叠加了 {rows2} 行 {cols2} 列子网格，每格左上角标注编号（如 {ids2[0]}…{ids2[-1]}；"
+                "编号 = 行号×列号 + 列号；仅在这张放大图内有效）。",
+                "请选择目标控件/点击点所在的子格；找不到目标（例如目标被裁掉/不在图内）status=not_found，不要猜。",
+                ("可选：在给出 grid_cell 的同时，如果能在放大图上更精确判断，给出 point_norm=[x,y]（norm1000，"
+                 "相对这张放大图，x 0最左→1000最右，y 0最上→1000最下）作为格内精修点；不确定就填 null，系统以 grid_cell 中心为准。\n"
+                 if self.grid_refine_point else ""),
+                "只输出 JSON：{\"status\":\"action|not_found|ambiguous|failed\",\"action\":\"...\","
+                "\"grid_cell\":\"g2_xx\",\"point_norm\":[x,y]或null,\"confidence\":0.0到1.0,\"reason\":\"简短原因\"}",
+            ]
+            data2 = await self._chat_json(system, "\n".join(lines2), data_url_from_pil(l2_img), max_tokens=self.max_tokens)
+            r2 = parse_grid_choice_reply(data2, hint=h, valid_ids=ids2, allow_point=True)
+            if not r2["ok"]:
+                return {"ok": False, "status": r2["status"], "action": r2["action"], "confidence": r2["confidence"],
+                        "reason": r2["reason"][:240], "target_found": False, "grid_used": True,
+                        "grid_chain": f"{cell1}→{r2['grid_cell'] or '?'}", "raw": {"L1": data1, "L2": data2}}
+            cell2 = r2["grid_cell"]
+            idx2 = grid_index(cell2)
+            rr2, cc2 = divmod(idx2, cols2)
+            cw, ch = (x1 - x0), (y1 - y0)
+            cell_x = x0 + cc2 * cw / cols2
+            cell_y = y0 + rr2 * ch / rows2
+            cell_w = cw / cols2
+            cell_h = ch / rows2
+            # default: matrix cell center (guaranteed inside selected cell)
+            px = cell_x + cell_w / 2.0
+            py = cell_y + cell_h / 2.0
+            refined = False
+            if self.grid_refine_point and r2.get("point_norm") is not None:
+                nx, ny = r2["point_norm"]
+                qx = x0 + (nx / 1000.0) * cw
+                qy = y0 + (ny / 1000.0) * ch
+                # accept the zoomed-crop point only when it agrees reasonably with the matrix cell
+                if (cell_x - 0.75 * cell_w <= qx <= cell_x + 1.75 * cell_w and
+                        cell_y - 0.75 * cell_h <= qy <= cell_y + 1.75 * cell_h):
+                    px, py = qx, qy
+                    refined = True
+            px = max(0.0, min(float(orig_w - 1), px))
+            py = max(0.0, min(float(orig_h - 1), py))
+            point_norm = [round(px / orig_w * 1000.0, 1), round(py / orig_h * 1000.0, 1)]
+            bbox_norm = [round(cell_x / orig_w * 1000.0, 1), round(cell_y / orig_h * 1000.0, 1),
+                         round(cell_w / orig_w * 1000.0, 1), round(cell_h / orig_h * 1000.0, 1)]
+            conf = min(float(r1.get("confidence") or 0.6), float(r2.get("confidence") or 0.6))
+            why = f"矩阵定位 {cell1}→{cell2}（{'格内精修点' if refined else '格子中心'}）"
+            reason = (why + "：" + str(r2.get("reason") or "")[:120]).strip("：")
+            return {
+                "ok": True, "status": "action", "action": normalize_action(h.get("action"), r2["action"]),
+                "point_norm": point_norm,
+                "bbox_norm": bbox_norm, "target_found": True, "confidence": _opt01(conf, 0.6),
+                "reason": reason[:240], "grid_used": True, "grid_chain": f"{cell1}→{cell2}",
+                "grid_refined": refined, "grid_bbox_norm": bbox_norm,
+                "raw": {"L1": data1, "L2": data2},
+            }
+        except HintAPIError as e:
+            return {"ok": False, "status": "failed", "action": normalize_action(h.get("action"), "click"),
+                    "error": str(e)[:240], "reason": f"矩阵定位 API 失败: {str(e)[:180]}", "grid_used": True}
+        except Exception as e:
+            return {"ok": False, "status": "failed", "action": normalize_action(h.get("action"), "click"),
+                    "error": f"{type(e).__name__}: {e}", "reason": f"矩阵定位异常: {type(e).__name__}: {e}"[:200],
+                    "grid_used": True}
+
+
+def parse_grid_choice_reply(data: Any, *, hint: Optional[dict] = None, valid_ids: Optional[set[str] | list[str]] = None,
+                            allow_point: bool = False) -> dict:
+    """Parse one matrix-grid locating reply (L1/L2). No raw coordinate is required."""
+    hint = hint or {}
+    action = normalize_action((data or {}).get("action") if isinstance(data, dict) else None, "click")
+    if not isinstance(data, dict):
+        return {"ok": False, "status": "failed", "action": action, "grid_cell": "", "point_norm": None,
+                "confidence": 0.0, "reason": "矩阵响应不是 JSON 对象", "error": str(data)[:200]}
+    status = str(data.get("status") or "action").strip().lower()
+    if status not in ("action", "not_found", "ambiguous", "failed"):
+        status = "action" if data.get("target_found", True) else "failed"
+    raw_cell = data.get("grid_cell", data.get("cell", data.get("choice", data.get("grid"))))
+    cell = str(raw_cell or "").strip().lower()
+    valid = set(valid_ids or [])
+    if not cell and isinstance(raw_cell, list) and raw_cell:
+        cell = str(raw_cell[0]).strip().lower()
+    if status == "action":
+        if not cell:
+            status = "failed"
+            reason = f"矩阵响应缺少 grid_cell（应为 g1_xx/g2_xx）"
+        elif valid and cell not in valid:
+            status = "failed"
+            reason = f"矩阵响应 grid_cell 无效: {cell}"
+        else:
+            reason = str(data.get("reason") or "")[:240]
+    else:
+        reason = str(data.get("reason") or "")[:240]
+    pt = None
+    if allow_point and status == "action":
+        raw_pt = data.get("point_norm", data.get("point"))
+        if isinstance(raw_pt, (list, tuple)) and len(raw_pt) >= 2:
+            try:
+                pt = [_clamp(raw_pt[0]), _clamp(raw_pt[1])]
+            except Exception:
+                pt = None
+    return {
+        "ok": status == "action" and (not valid or cell in valid),
+        "status": status if status in ("action", "not_found", "ambiguous", "failed") else "failed",
+        "action": action, "grid_cell": cell if (not valid or cell in valid) else cell,
+        "point_norm": pt,
+        "confidence": _opt01(data.get("confidence"), 0.6),
+        "reason": reason,
+        "raw": data,
+    }
 
 
 def parse_execution_reply(data: Any, *, hint: Optional[dict] = None) -> dict:

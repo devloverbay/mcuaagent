@@ -12,7 +12,8 @@ from PIL import ImageDraw
 from helpers import make_cfg, make_image, make_obs, make_window
 
 from mcuaagent.decision.hint_clients import (
-    ExecutionAPIClient, PredictorAPIClient, parse_execution_reply, parse_predictor_reply,
+    ExecutionAPIClient, PredictorAPIClient, parse_execution_reply, parse_grid_choice_reply,
+    parse_predictor_reply,
 )
 from mcuaagent.models import ActionResult, Plan, PlanStep, Rect
 from mcuaagent.runtime.hint_runner import HintPipelineRunner
@@ -62,6 +63,87 @@ def test_parse_execution_reply_action_point_bbox_and_missing_point():
     # clamping
     r5 = parse_execution_reply({"status": "action", "action": "click", "point_norm": [1200, -5]}, hint={"action": "click"})
     assert r5["point_norm"] == [1000.0, 0.0]
+
+
+def test_parse_grid_choice_reply_walks_cells_without_raw_coordinates():
+    from mcuaagent.decision.grid import grid_ids
+    ids1 = grid_ids(8, 8, "g1")
+    r = parse_grid_choice_reply({"status": "action", "action": "click", "grid_cell": "g1_23",
+                                 "confidence": 0.9, "reason": "在第3行第8列"}, hint={"action": "click"}, valid_ids=ids1)
+    assert r["ok"] and r["grid_cell"] == "g1_23" and r["confidence"] == pytest.approx(0.9)
+    # missing cell / invalid cell must not become a blind click
+    r2 = parse_grid_choice_reply({"status": "action", "action": "click"}, hint={"action": "click"}, valid_ids=ids1)
+    assert not r2["ok"] and r2["status"] == "failed" and "缺少 grid_cell" in r2["reason"]
+    r3 = parse_grid_choice_reply({"status": "action", "action": "click", "grid_cell": "g1_99"},
+                                 hint={"action": "click"}, valid_ids=ids1)
+    assert not r3["ok"] and r3["status"] == "failed" and "无效" in r3["reason"]
+    # not_found/ambiguous pass through; point_norm is optional refinement only
+    r4 = parse_grid_choice_reply({"status": "not_found", "reason": "没看到"}, valid_ids=ids1)
+    assert not r4["ok"] and r4["status"] == "not_found"
+    r5 = parse_grid_choice_reply({"status": "action", "grid_cell": "g1_00", "point_norm": [1200, -5]},
+                                 valid_ids=ids1, allow_point=True)
+    assert r5["ok"] and r5["point_norm"] == [1000.0, 0.0]
+
+
+def test_execution_grid_two_level_matrix_returns_cell_center_or_refined_point():
+    seen = []
+    l2_point = {"value": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        system = body["messages"][0]["content"]
+        content = body["messages"][-1]["content"]
+        text = content[0]["text"] if isinstance(content, list) else content
+        has_image = isinstance(content, list) and any(p.get("type") == "image_url" for p in content)
+        seen.append({"system": system, "text": text, "image": has_image, "model": body["model"]})
+        if "粗网格" in text and "局部放大图" not in text:
+            out = {"status": "action", "action": "click", "grid_cell": "g1_23", "confidence": 0.9, "reason": "L1"}
+        elif l2_point["value"] is None:
+            out = {"status": "action", "action": "click", "grid_cell": "g2_005",
+                   "point_norm": None, "confidence": 0.95, "reason": "L2"}
+        else:
+            out = {"status": "action", "action": "click", "grid_cell": "g2_065",
+                   "point_norm": l2_point["value"], "confidence": 0.95, "reason": "L2"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
+
+    cfg = make_cfg(
+        hint_pipeline__execution__base_url="https://execution.test/v1",
+        hint_pipeline__execution__model="execution-model",
+        hint_pipeline__grid__enabled=True,
+        hint_pipeline__grid__l1_grid=8,
+        hint_pipeline__grid__l2_grid=12,
+        hint_pipeline__grid__l2_pad_ratio=0.25,
+        hint_pipeline__grid__refine_point=True,
+    )
+    img = make_image(color=(250, 250, 250), size=(1000, 1000))
+    client = ExecutionAPIClient(cfg, transport=httpx.MockTransport(handler))
+
+    async def go():
+        res_center = await client.execute({"action": "click", "target": "按钮"}, "data:image/png;base64,AAA",
+                                          [], image_pil=img)
+        l2_point["value"] = [480, 480]
+        res_point = await client.execute({"action": "click", "target": "按钮"}, "data:image/png;base64,AAA",
+                                         [], image_pil=img)
+        await client.aclose()
+        return res_center, res_point
+
+    res_center, res_point = asyncio.run(go())
+    assert len(seen) == 4  # L1 + L2 per execute, all with grid images
+    assert all(s["image"] for s in seen) and all("矩阵" in s["system"] for s in seen)
+    assert seen[0]["model"] == "execution-model" and "粗网格" in seen[0]["text"]
+    assert "局部放大图" in seen[1]["text"] and "g1_23" in seen[1]["text"]
+    # L1 g1_23 -> row 2, col 7 of 8x8; pad 25% gives crop px x[843.75..1000], y[218.75..406.25]
+    # L2 g2_005 on 12x12 -> row 0, col 5 cell x=908.854..921.875, y=218.75..234.375
+    assert res_center["ok"], res_center
+    assert res_center["grid_used"] and res_center["grid_chain"] == "g1_23→g2_005"
+    assert res_center["grid_refined"] is False
+    assert res_center["point_norm"] == pytest.approx([915.4, 226.6], abs=0.2)
+    assert res_center["bbox_norm"] == pytest.approx([908.9, 218.8, 13.0, 15.6], abs=0.2)
+    # L2 cell + point_norm [480,480] in zoomed crop -> orig (918.75, 308.75), accepted inside/near cell g2_065
+    assert res_point["ok"] and res_point["grid_chain"] == "g1_23→g2_065"
+    assert res_point["grid_refined"] is True
+    assert res_point["point_norm"] == pytest.approx([918.8, 308.8], abs=0.2)
+    assert res_point["bbox_norm"] == pytest.approx([908.9, 296.9, 13.0, 15.6], abs=0.2)
 
 
 def test_async_clients_predictor_and_execution_are_separate_requests_with_image_only():
@@ -182,9 +264,11 @@ class _FakeExecution:
     def __init__(self, replies):
         self.replies = list(replies)
         self.calls = []
+        self.image_pils = []
 
-    async def execute(self, hint, image_data_url, previous_attempts=None):
+    async def execute(self, hint, image_data_url, previous_attempts=None, *, image_pil=None):
         self.calls.append({"hint": hint, "image": image_data_url, "previous_attempts": previous_attempts})
+        self.image_pils.append(image_pil)
         r = self.replies.pop(0) if self.replies else {"ok": False, "status": "failed", "reason": "no reply"}
         return r
 
