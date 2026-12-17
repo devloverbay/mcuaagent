@@ -61,3 +61,35 @@ def test_plain_key_has_no_modifier_events(monkeypatch):
     assert [e["keycode"] for e in POSTED] == [mi.KEYCODES["return"], mi.KEYCODES["return"]]
     assert [e["down"] for e in POSTED] == [True, False]
     assert all(e["flags"] == 0 for e in POSTED)
+
+
+def test_synthetic_mouse_click_activates_pointer_shield_around_click(monkeypatch):
+    flags = []
+    mi.set_synthetic_click_shield(lambda active: flags.append(bool(active)))
+    monkeypatch.setattr(mi, "mouse_move", lambda *a, **k: None)
+    monkeypatch.setattr(mi, "_post", lambda ev: None)
+    monkeypatch.setattr(mi.time, "sleep", lambda s: None)
+
+    class _FakeQ:
+        kCGEventLeftMouseDown = 1
+        kCGEventLeftMouseUp = 2
+        kCGEventRightMouseDown = 3
+        kCGEventRightMouseUp = 4
+        kCGMouseButtonLeft = 0
+        kCGMouseButtonRight = 1
+        kCGMouseEventClickState = 2
+
+        @staticmethod
+        def CGEventCreateMouseEvent(*a):
+            return object()
+
+        @staticmethod
+        def CGEventSetIntegerValueField(*a):
+            pass
+
+    monkeypatch.setattr(mi, "Quartz", _FakeQ)
+    try:
+        mi.mouse_click(100, 200)
+        assert flags == [True, False]  # HUD made click-through only during the synthetic click
+    finally:
+        mi.set_synthetic_click_shield(None)

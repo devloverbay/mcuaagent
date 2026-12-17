@@ -1280,7 +1280,23 @@ class CallHud(AppKit.NSObject):
         self._typing_view = None
         self._timer = None
         self._typing_collapsed = False
+        self._click_through = False
         return self
+
+    def setClickThrough_(self, value):
+        """ObjC selector (called synchronously from worker via performSelectorOnMainThread) to make all HUD
+        panels ignore mouse events while the agent posts synthetic clicks, then restore user interactivity."""
+        try:
+            flag = bool(value.boolValue()) if hasattr(value, "boolValue") else bool(value)
+        except Exception:
+            flag = bool(value)
+        self._click_through = flag
+        for p in (self._orb_panel, self._pill_panel, self._bubble_panel, self._typing_panel):
+            if p is not None:
+                try:
+                    p.setIgnoresMouseEvents_(flag)
+                except Exception:
+                    pass
 
     @objc.python_method
     def setOnOrbClick_(self, cb):
@@ -1385,6 +1401,13 @@ class CallHud(AppKit.NSObject):
                 self._typing_panel.setMovableByWindowBackground_(True)
             except Exception:
                 pass
+        if getattr(self, "_click_through", False):
+            for p in (self._orb_panel, self._pill_panel, self._bubble_panel, self._typing_panel):
+                if p is not None:
+                    try:
+                        p.setIgnoresMouseEvents_(True)
+                    except Exception:
+                        pass
 
     @objc.python_method
     def _layout(self):
@@ -1709,6 +1732,7 @@ class CallHud(AppKit.NSObject):
     def _hide_main(self):
         self.visible = False
         self._mode = "idle"
+        self._click_through = False
         if self._timer is not None:
             try:
                 self._timer.invalidate()

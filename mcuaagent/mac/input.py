@@ -38,6 +38,25 @@ MODIFIER_KEYCODES = {
 }
 
 
+# Optional callback registered by the GUI (CallHud) to make its floating HUD panels click-through while the
+# agent posts synthetic mouse events, so agent clicks never land on its own orb/input panel or stop itself.
+_SYNTHETIC_POINTER_SHIELD = None
+
+
+def set_synthetic_click_shield(cb) -> None:
+    global _SYNTHETIC_POINTER_SHIELD
+    _SYNTHETIC_POINTER_SHIELD = cb
+
+
+def _shield_pointer(active: bool) -> None:
+    cb = _SYNTHETIC_POINTER_SHIELD
+    if callable(cb):
+        try:
+            cb(bool(active))
+        except Exception:
+            pass
+
+
 class InputError(Exception):
     pass
 
@@ -84,35 +103,44 @@ def mouse_click(x: float, y: float, button: str = "left", clicks: int = 1, inter
         down_t, up_t, btn = Quartz.kCGEventRightMouseDown, Quartz.kCGEventRightMouseUp, Quartz.kCGMouseButtonRight
     else:
         down_t, up_t, btn = Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp, Quartz.kCGMouseButtonLeft
-    mouse_move(x, y, settle=0.03)
-    clicks = max(1, int(clicks))
-    for i in range(1, clicks + 1):
-        down = Quartz.CGEventCreateMouseEvent(None, down_t, (float(x), float(y)), btn)
-        Quartz.CGEventSetIntegerValueField(down, Quartz.kCGMouseEventClickState, i)
-        _post(down)
-        time.sleep(0.025)
-        up = Quartz.CGEventCreateMouseEvent(None, up_t, (float(x), float(y)), btn)
-        Quartz.CGEventSetIntegerValueField(up, Quartz.kCGMouseEventClickState, i)
-        _post(up)
-        if i < clicks:
-            time.sleep(interval)
+    _shield_pointer(True)
+    try:
+        mouse_move(x, y, settle=0.03)
+        clicks = max(1, int(clicks))
+        for i in range(1, clicks + 1):
+            down = Quartz.CGEventCreateMouseEvent(None, down_t, (float(x), float(y)), btn)
+            Quartz.CGEventSetIntegerValueField(down, Quartz.kCGMouseEventClickState, i)
+            _post(down)
+            time.sleep(0.025)
+            up = Quartz.CGEventCreateMouseEvent(None, up_t, (float(x), float(y)), btn)
+            Quartz.CGEventSetIntegerValueField(up, Quartz.kCGMouseEventClickState, i)
+            _post(up)
+            if i < clicks:
+                time.sleep(interval)
+        time.sleep(0.03)
+    finally:
+        _shield_pointer(False)
 
 
 def mouse_drag(x1: float, y1: float, x2: float, y2: float, duration: float = 0.35, steps: int = 14) -> None:
-    mouse_move(x1, y1, settle=0.03)
-    down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (float(x1), float(y1)), Quartz.kCGMouseButtonLeft)
-    _post(down)
-    time.sleep(0.03)
-    for i in range(1, steps + 1):
-        t = i / steps
-        x = x1 + (x2 - x1) * t
-        y = y1 + (y2 - y1) * t
-        ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, (float(x), float(y)), Quartz.kCGMouseButtonLeft)
-        _post(ev)
-        time.sleep(max(0.005, duration / steps))
-    time.sleep(0.03)
-    up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (float(x2), float(y2)), Quartz.kCGMouseButtonLeft)
-    _post(up)
+    _shield_pointer(True)
+    try:
+        mouse_move(x1, y1, settle=0.03)
+        down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (float(x1), float(y1)), Quartz.kCGMouseButtonLeft)
+        _post(down)
+        time.sleep(0.03)
+        for i in range(1, steps + 1):
+            t = i / steps
+            x = x1 + (x2 - x1) * t
+            y = y1 + (y2 - y1) * t
+            ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, (float(x), float(y)), Quartz.kCGMouseButtonLeft)
+            _post(ev)
+            time.sleep(max(0.005, duration / steps))
+        time.sleep(0.03)
+        up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (float(x2), float(y2)), Quartz.kCGMouseButtonLeft)
+        _post(up)
+    finally:
+        _shield_pointer(False)
 
 
 def _catmull_rom(points: list[tuple[float, float]], closed: bool = False, samples: int = 10) -> list[tuple[float, float]]:
@@ -142,7 +170,7 @@ def _catmull_rom(points: list[tuple[float, float]], closed: bool = False, sample
     return out
 
 
-def draw_polyline(
+def _draw_polyline_impl(
     points: list[tuple[float, float]],
     *,
     closed: bool = False,
@@ -219,7 +247,16 @@ def draw_polyline(
     return {"events": posted, "duration_s": round(dur, 3), "distance": round(total, 1)}
 
 
-def scroll(
+
+def draw_polyline(*args, **kwargs) -> dict:
+    _shield_pointer(True)
+    try:
+        return _draw_polyline_impl(*args, **kwargs)
+    finally:
+        _shield_pointer(False)
+
+
+def _scroll_impl(
     dy: float,
     dx: float = 0,
     unit: str = "line",
@@ -377,3 +414,11 @@ class Clipboard:
         finally:
             self.restore(snap)
         return snap
+
+
+def scroll(*args, **kwargs) -> int:
+    _shield_pointer(True)
+    try:
+        return _scroll_impl(*args, **kwargs)
+    finally:
+        _shield_pointer(False)

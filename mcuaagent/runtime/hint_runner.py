@@ -515,8 +515,12 @@ class HintPipelineRunner:
             scr_area = scr.area if scr is not None else 0.0
         except Exception:
             scr_area = 0.0
+        my_pid = os.getpid()
         for w in (getattr(obs, "windows", None) or []):
             if w.alpha <= 0.05 or not w.bounds.contains_point(x_pt, y_pt):
+                continue
+            if int(getattr(w, "pid", 0) or 0) == int(my_pid):
+                # own GUI / floating call HUD windows must never become the click target
                 continue
             # full-screen Dock / Notification Center passthrough overlays are not click targets for normal clicks;
             # the Dock overlay is the real target only in the bottom icon strip (approx last 90pt)

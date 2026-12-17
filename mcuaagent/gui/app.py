@@ -118,6 +118,11 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
         )
         self.call_hud = CallHud.alloc().initWithOnSend_(self._call_send)
         self.call_hud.setOnOrbClick_(self._call_orb_clicked)
+        try:
+            from ..mac import input as mac_input
+            mac_input.set_synthetic_click_shield(self._hud_click_shield)
+        except Exception:
+            pass
         self.ui_build_main_menu()
         self.ui_build_status_item()
         self.ui_build_window()
@@ -717,6 +722,19 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             # but resigns key focus so the agent gets keyboard events back
             self.call_hud.show_running(task=task, kind="speaking")
 
+    def _hud_click_shield(self, active: bool):
+        """Called by mac_input before/after posting synthetic mouse events: let clicks pass through HUD panels."""
+        if self.call_hud is None:
+            return
+        try:
+            if AppKit.NSThread.isMainThread():
+                self.call_hud.setClickThrough_(bool(active))
+            else:
+                self.call_hud.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "setClickThrough:", AppKit.NSNumber.numberWithBool_(bool(active)), True)
+        except Exception:
+            pass
+
     def _call_orb_clicked(self):
         if self.controller is not None and self.controller.busy:
             self.controller.stop()
@@ -768,6 +786,11 @@ class MCUAAgentAppDelegate(AppKit.NSObject):
             self.open_path(self.controller.last_trace_dir)
 
     def onQuit_(self, sender):
+        try:
+            from ..mac import input as mac_input
+            mac_input.set_synthetic_click_shield(None)
+        except Exception:
+            pass
         try:
             if self.call_hud is not None:
                 self.call_hud.hide()

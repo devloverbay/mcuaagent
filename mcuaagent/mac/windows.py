@@ -339,8 +339,12 @@ def hit_test_window_at(x: float, y: float) -> Optional[WindowInfo]:
     passthrough overlays such as Dock / Notification Center)."""
     scr = screen_rect(1)
     dock_band_y = scr.y + scr.h - 90.0
+    my_pid = os.getpid()
     for w in list_windows(on_screen_only=True):
         if w.alpha <= 0.01:
+            continue
+        if int(w.pid) == int(my_pid):
+            # never treat our own GUI / floating call HUD windows as click targets or occluders
             continue
         if _is_fullscreen_passthrough_overlay(w):
             # full-screen Dock overlay DOES receive clicks in the bottom icon strip; other overlays are passthrough
