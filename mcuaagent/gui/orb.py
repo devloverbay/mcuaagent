@@ -22,16 +22,16 @@ import AppKit
 import objc
 from PyObjCTools import AppHelper
 
-# palette copied from cncontrol HudColors
+# warm sunset/glass palette (no purple/blue)
 RED = (1.00, 0.32, 0.26)
-MAGENTA = (0.72, 0.28, 0.98)
-VIOLET = (0.48, 0.30, 1.00)
-BLUE = (0.20, 0.44, 1.00)
-CYAN = (0.18, 0.80, 1.00)
+CORAL = (1.00, 0.44, 0.30)
+ROSE = (0.95, 0.30, 0.44)
+AMBER = (1.00, 0.70, 0.26)
+GOLD = (1.00, 0.82, 0.38)
+PEACH = (1.00, 0.60, 0.42)
 GREEN = (0.22, 0.83, 0.52)
-AMBER = (1.00, 0.68, 0.22)
-ORBIT = [RED, MAGENTA, VIOLET, BLUE, CYAN, RED]
-HOVER_ORBIT = [(1.00, 0.52, 0.48), (0.86, 0.12, 0.28), (1.00, 0.48, 0.42), (0.86, 0.12, 0.28)]
+ORBIT = [GOLD, AMBER, CORAL, ROSE, PEACH, GOLD]
+HOVER_ORBIT = [PEACH, ROSE, CORAL, ROSE]
 
 
 def rgba(r: float, g: float, b: float, a: float = 1.0):
@@ -41,14 +41,14 @@ def rgba(r: float, g: float, b: float, a: float = 1.0):
 def accent_rgb(kind: str) -> tuple[float, float, float]:
     return {
         "listening": GREEN,
-        "speaking": BLUE,
+        "speaking": CORAL,
         "thinking": AMBER,
         "busy": (0.72, 0.72, 0.72),
         "success": GREEN,
         "error": RED,
         "failed": RED,
-        "idle": (0.42, 0.54, 0.98),
-    }.get(kind, BLUE)
+        "idle": PEACH,
+    }.get(kind, CORAL)
 
 
 def _activate_app():
@@ -307,18 +307,18 @@ class OrbHUDView(_AnimatedView):
         except Exception:
             rgba(0.95, 0.98, 1.0, 0.97).setFill()
             eye.fill()
-        # iris (gradient blue -> violet/cyan)
+        # iris (warm gold -> amber -> coral gradient)
         ir = 5.4 * scale
         iris = self._oval_path(cx, cy, ir)
         try:
             grad = AppKit.NSGradient.alloc().initWithColors_([
-                rgba(*CYAN, 0.98), rgba(*BLUE, 0.98), rgba(*VIOLET, 0.98)])
+                rgba(*GOLD, 0.98), rgba(*AMBER, 0.98), rgba(*CORAL, 0.98)])
             grad.drawInBezierPath_angle_(iris, 35.0)
             iris.setLineWidth_(0.7 * scale)
             rgba(1, 1, 1, 0.55).setStroke()
             iris.stroke()
         except Exception:
-            rgba(*BLUE, 0.95).setFill()
+            rgba(*CORAL, 0.95).setFill()
             iris.fill()
         # pupil + specular highlight
         pupil = self._oval_path(cx, cy, 2.35 * scale)
@@ -451,7 +451,7 @@ class OrbHUDView(_AnimatedView):
                 x = (-42.0 + 84.0 * phase) * scale - band_w / 2.0
                 band_rect = AppKit.NSMakeRect(x, -band_h / 2.0, band_w, band_h)
                 sg = AppKit.NSGradient.alloc().initWithColors_([
-                    rgba(1, 1, 1, 0.0), rgba(1, 1, 1, 0.88), rgba(*CYAN, 0.58), rgba(1, 1, 1, 0.0)])
+                    rgba(1, 1, 1, 0.0), rgba(1, 1, 1, 0.88), rgba(*GOLD, 0.62), rgba(1, 1, 1, 0.0)])
                 sg.drawInRect_angle_(band_rect, 0.0)
                 NSGraphicsContext.restoreGraphicsState()
                 ctx.restoreGraphicsState()
@@ -639,7 +639,7 @@ class StatusPillView(_AnimatedView):
 
 
 class HudButton(AppKit.NSButton):
-    """Modern capsule button (primary blue-violet, red stop, translucent secondary)."""
+    """Modern capsule button (primary amber-coral, red stop, translucent secondary)."""
 
     def acceptsFirstMouse_(self, event):
         return True
@@ -696,8 +696,8 @@ class HudButton(AppKit.NSButton):
             sh.setShadowColor_(rgba(0, 0, 0, 0.22))
             sh.set()
             if style == "primary":
-                c1 = (0.28 + 0.06 * hover, 0.50 + 0.05 * hover, 1.00)
-                c2 = (0.52 + 0.05 * hover, 0.34, 1.00)
+                c1 = (1.00, 0.72 + 0.04 * hover, 0.34)
+                c2 = (1.00, 0.38 + 0.04 * hover, 0.30)
                 grad = AppKit.NSGradient.alloc().initWithColors_([rgba(*c1, 1.0), rgba(*c2, 1.0)])
                 grad.drawInBezierPath_angle_(path, 0.0)
             elif style == "stop":
@@ -911,8 +911,8 @@ class HudIconButton(AppKit.NSButton):
         try:
             if style == "primary":
                 grad = AppKit.NSGradient.alloc().initWithColors_([
-                    rgba(0.30 + 0.06 * hover, 0.52 + 0.05 * hover, 1.0, 1.0),
-                    rgba(0.54 + 0.05 * hover, 0.34, 1.0, 1.0)])
+                    rgba(1.0, 0.74 + 0.04 * hover, 0.34, 1.0),
+                    rgba(1.0, 0.40 + 0.04 * hover, 0.30, 1.0)])
                 grad.drawInBezierPath_angle_(path, 0.0)
             else:
                 rgba(1, 1, 1, 0.10 + 0.09 * hover if enabled else 0.05).setFill()
@@ -1008,6 +1008,34 @@ def make_icon_button(icon: str, target, action, frame, *, style: str = "glass"):
     return btn
 
 
+class GlassSheenView(AppKit.NSView):
+    """Transparent sheen + rim overlay for frosted-glass capsules."""
+
+    def hitTest_(self, point):
+        return None
+
+    def drawRect_(self, dirtyRect):
+        b = self.bounds()
+        w, h = b.size.width, b.size.height
+        if w <= 2 or h <= 2:
+            return
+        capsule = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            AppKit.NSMakeRect(0.5, 0.5, w - 1.0, h - 1.0), (h - 1.0) / 2.0, (h - 1.0) / 2.0)
+        try:
+            sheen = AppKit.NSGradient.alloc().initWithColors_([
+                rgba(1, 1, 1, 0.17), rgba(1, 1, 1, 0.055), rgba(1, 1, 1, 0.015)])
+            sheen.drawInBezierPath_angle_(capsule, 90.0)
+            capsule.setLineWidth_(0.9)
+            rgba(1, 1, 1, 0.28).setStroke()
+            capsule.stroke()
+            hl = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                AppKit.NSMakeRect(h / 2.0, h - 3.2, max(4.0, w - h), 1.4), 0.7, 0.7)
+            rgba(1, 1, 1, 0.28).setFill()
+            hl.fill()
+        except Exception:
+            pass
+
+
 class CallTextField(AppKit.NSTextField):
     """Single-line task field that also grabs key focus on the first click while the HUD is inactive."""
 
@@ -1030,7 +1058,7 @@ class CallTextField(AppKit.NSTextField):
 
 
 class CallTypingView(AppKit.NSView):
-    """Bottom-center task input capsule with collapse-to-keyboard-button (cncontrol TypingHudView)."""
+    """Bottom-center frosted-glass task input capsule with collapse-to-keyboard-button."""
 
     def initWithFrame_(self, frame):
         self = objc.super(CallTypingView, self).initWithFrame_(frame)
@@ -1039,18 +1067,46 @@ class CallTypingView(AppKit.NSView):
         self._on_submit = None
         self._on_toggle = None
         self._collapsed = False
+        # frosted glass backdrop (NSVisualEffectView blur + subtle warm tint) behind the capsule
+        glass = AppKit.NSVisualEffectView.alloc().initWithFrame_(AppKit.NSMakeRect(8, 6, 544, 44))
+        glass.setMaterial_(AppKit.NSVisualEffectMaterialHUDWindow)
+        glass.setBlendingMode_(AppKit.NSVisualEffectBlendingModeBehindWindow)
+        glass.setState_(AppKit.NSVisualEffectStateActive)
+        try:
+            glass.setAppearance_(AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua))
+        except Exception:
+            pass
+        try:
+            glass.setWantsLayer_(True)
+            glass.layer().setCornerRadius_(22.0)
+            glass.layer().setMasksToBounds_(True)
+            glass.layer().setBackgroundColor_(rgba(1.0, 0.95, 0.88, 0.12).CGColor())
+        except Exception:
+            pass
+        self._glass = glass
+        self.addSubview_(self._glass)
+        self._sheen = GlassSheenView.alloc().initWithFrame_(AppKit.NSMakeRect(8, 6, 544, 44))
+        self.addSubview_(self._sheen)
         # NSTextField draws text ~4.5pt above the frame center inside a borderless cell; offset down so the
         # placeholder/typed text sits optically centered in the capsule (capsule center y=28).
+        field_font = AppKit.NSFont.systemFontOfSize_weight_(14.5, 0.18)
         self._field = CallTextField.alloc().initWithFrame_(AppKit.NSMakeRect(52, 9.5, 452, 28))
-        self._field.setFont_(AppKit.NSFont.systemFontOfSize_weight_(14.5, 0.18))
-        self._field.setPlaceholderString_("输入任务，回车发送…")
+        self._field.setFont_(field_font)
+        try:
+            ph = AppKit.NSAttributedString.alloc().initWithString_attributes_(
+                "输入任务，回车发送…",
+                {AppKit.NSFontAttributeName: field_font,
+                 AppKit.NSForegroundColorAttributeName: rgba(1.0, 0.96, 0.90, 0.46)})
+            self._field.setPlaceholderAttributedString_(ph)
+        except Exception:
+            self._field.setPlaceholderString_("输入任务，回车发送…")
         try:
             self._field.setFocusRingType_(AppKit.NSFocusRingTypeNone)
         except Exception:
             pass
         self._field.setBezeled_(False)
         self._field.setDrawsBackground_(False)
-        self._field.setTextColor_(rgba(0.97, 0.98, 1.0, 0.96))
+        self._field.setTextColor_(rgba(1.0, 0.97, 0.92, 0.97))
         self._field.setEditable_(True)
         self._field.setSelectable_(True)
         self._field.setUsesSingleLineMode_(True)
@@ -1076,7 +1132,31 @@ class CallTypingView(AppKit.NSView):
                                           style="glass")
         self._keyboard.setHidden_(True)
         self.addSubview_(self._keyboard)
+        self.layoutBackdrop()
         return self
+
+    @objc.python_method
+    def layoutBackdrop(self):
+        b = self.bounds()
+        w, h = b.size.width, b.size.height
+        if self._collapsed:
+            rect = AppKit.NSMakeRect(10, 7, 42, 42)
+            radius = 21.0
+            self._sheen.setHidden_(True)
+        else:
+            rect = AppKit.NSMakeRect(8, 6, max(1.0, w - 16.0), max(1.0, h - 12.0))
+            radius = max(1.0, (h - 12.0) / 2.0)
+            self._sheen.setHidden_(False)
+            self._sheen.setFrame_(rect)
+            try:
+                self._sheen.setNeedsDisplay_(True)
+            except Exception:
+                pass
+        try:
+            self._glass.setFrame_(rect)
+            self._glass.layer().setCornerRadius_(radius)
+        except Exception:
+            pass
 
     @objc.python_method
     def setOnSubmit_(self, cb):
@@ -1094,6 +1174,7 @@ class CallTypingView(AppKit.NSView):
         self._collapse.setHidden_(hidden)
         self._send.setHidden_(hidden)
         self._keyboard.setHidden_(not self._collapsed)
+        self.layoutBackdrop()
         self.setNeedsDisplay_(True)
 
     @objc.python_method
@@ -1156,31 +1237,8 @@ class CallTypingView(AppKit.NSView):
         return False
 
     def drawRect_(self, dirtyRect):
-        if self._collapsed:
-            return
-        b = self.bounds()
-        w, h = b.size.width, b.size.height
-        if w <= 2 or h <= 2:
-            return
-        card = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            AppKit.NSMakeRect(8, 6, w - 16, h - 12), (h - 12) / 2.0, (h - 12) / 2.0)
-        try:
-            AppKit.NSGraphicsContext.saveGraphicsState()
-            sh = AppKit.NSShadow.alloc().init()
-            sh.setShadowOffset_(AppKit.NSMakeSize(0.0, -4.0))
-            sh.setShadowBlurRadius_(12.0)
-            sh.setShadowColor_(rgba(0, 0, 0, 0.28))
-            sh.set()
-            grad = AppKit.NSGradient.alloc().initWithColors_([
-                rgba(0.20, 0.23, 0.33, 0.90), rgba(0.10, 0.12, 0.19, 0.92)])
-            grad.drawInBezierPath_angle_(card, 90.0)
-            AppKit.NSGraphicsContext.restoreGraphicsState()
-            card.setLineWidth_(0.9)
-            rgba(1, 1, 1, 0.18).setStroke()
-            card.stroke()
-        except Exception:
-            rgba(0.14, 0.17, 0.26, 0.9).setFill()
-            card.fill()
+        # backdrop is a real NSVisualEffectView + GlassSheenView; nothing to paint here
+        return
 
 
 class CallInputPanel(AppKit.NSPanel):
@@ -1213,6 +1271,7 @@ class CallHud(AppKit.NSObject):
         self._pill_panel = None
         self._pill_glass = None
         self._pill_width = 200.0
+        self._pill_tint_kind = None
         self._bubble_panel = None
         self._typing_panel = None
         self._orb_view = None
@@ -1374,6 +1433,10 @@ class CallHud(AppKit.NSObject):
             tw = 62.0 if self._typing_collapsed else 560.0
             if self._typing_view is not None:
                 self._typing_view.setFrame_(AppKit.NSMakeRect(0.0, 0.0, tw, 56.0))
+                try:
+                    self._typing_view.layoutBackdrop()
+                except Exception:
+                    pass
             self._typing_panel.setFrame_display_(
                 AppKit.NSMakeRect(mid_x - tw / 2.0, float(vf.origin.y) + 16.0, tw, 56.0), True)
 
@@ -1398,7 +1461,8 @@ class CallHud(AppKit.NSObject):
             self._pill_view.setStringValue_(self._status_text_for_display())
             self._pill_view.setKind_(kind_now)
             self._pill_view.setActive_(self._mode == "running")
-            if self._pill_glass is not None:
+            if self._pill_glass is not None and kind_now != getattr(self, "_pill_tint_kind", None):
+                self._pill_tint_kind = kind_now
                 rgb = accent_rgb(kind_now)
                 try:
                     self._pill_glass.layer().setBackgroundColor_(rgba(rgb[0], rgb[1], rgb[2], 0.18).CGColor())
