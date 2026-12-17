@@ -223,6 +223,8 @@ obs:
   # 受控显示器序号：1 = 主屏，2 = 第二块屏（与 `screencapture -D` 编号一致；显示器不存在时回退主屏）
   display: "${MCUAAGENT_OBS_DISPLAY:-1}"
   capture_timeout_s: 5.0
+  initial_stabilize_ms: 800          # Hint 管线初始观测稳定：最多等待多久让窗口/动画稳定（连续两帧 diff<=阈值即停止）
+  initial_stable_diff: 0.002         # 连续两帧整屏像素变化率 <= 此值视为画面稳定
   screen_max_apps: 5                 # 整屏模式下最多读取 AX 的可见 app 数（按窗口前后顺序）
   screen_ax_per_app_nodes: 600       # 单个 app 的 AX 节点上限
   screen_ax_total_timeout_ms: 1500   # 所有 app 的 AX 总时间预算（超出后只用已读取部分）

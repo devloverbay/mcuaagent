@@ -588,6 +588,33 @@ def test_slow_prefetch_is_cancelled_after_bounded_wait_not_blocking_task(tmp_pat
     assert runner.timings["predictor_calls"] == 2  # live hint + live completion after prefetch cancelled
 
 
+def test_initial_observation_waits_for_transition_animation_to_settle(tmp_path):
+    img_a = make_image(color=(255, 255, 255), size=(500, 500))
+    img_b = make_image(color=(30, 30, 30), size=(500, 500))
+    phases = []
+
+    def fake_capture(cfg, phase):
+        phases.append(phase)
+        img = img_a if len(phases) == 1 else img_b  # first frame mid-animation, then settled
+        return _screen_obs(img, phase=phase)
+
+    planner = _FakePlanner(plan=Plan(goal="已完成", steps=[PlanStep(1, "等待完成", action_hint="click")], done_rule={}))
+    predictor = _FakePredictor([{"ok": True, "step_index": 1, "task_complete": True, "needs_replan": False,
+                                 "prev_step_ok": True, "reason": "已完成", "hint": None}])
+    cfg = make_cfg(hint_pipeline__enabled=True, obs__initial_stabilize_ms=400, obs__initial_stable_diff=0.002,
+                   hint_pipeline__max_hints=3, logging__runs_dir=str(tmp_path))
+    events = []
+    runner = HintPipelineRunner(cfg, planner=planner, executor=_FakeExecutor(), safety=_FakeSafety(),
+                                on_event=lambda k, d: events.append((k, d)), runs_dir=str(tmp_path),
+                                predictor_client=predictor, execution_client=_FakeExecution([]), capture_fn=fake_capture)
+    result = runner.run("测试")
+    assert result.status == "SUCCESS"
+    # initial + one unstable stable-check + one stable check
+    assert phases[:3] == ["initial", "initial_stable", "initial_stable"]
+    notes = "\n".join(str(d.get("text", "")) for k, d in events if k == "note")
+    assert "初始画面稳定等待" in notes
+
+
 def test_predictor_prompt_marks_speculative_mode():
     seen = []
 

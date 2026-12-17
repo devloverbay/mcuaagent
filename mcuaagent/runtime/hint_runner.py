@@ -214,6 +214,8 @@ class HintPipelineRunner:
         self.history_for_llm = int(get("runtime.history_for_llm", 4) or 4)
         self.spec_prefetch = bool(get("hint_pipeline.speculative_prefetch", False))
         self.prefetch_wait_ms = max(0, int(get("hint_pipeline.prefetch_wait_ms", 2000) or 0))
+        self.initial_stabilize_ms = max(0, int(get("obs.initial_stabilize_ms", 0) or 0))
+        self.initial_stable_diff = float(get("obs.initial_stable_diff", 0.002) or 0.002)
         self.trace: Optional[TraceWriter] = None
         self._last_obs: Optional[Observation] = None
         self._prefetch_task: Optional[asyncio.Task] = None
@@ -639,6 +641,36 @@ class HintPipelineRunner:
                 obs = await asyncio.to_thread(self._light_observe, "initial", 0, "initial")
             except Exception as e:
                 return self._finish(result, "FAILED", detail="观测失败", reason=f"截图观测失败: {e}", attribution="OBS_ERROR")
+            if self.initial_stabilize_ms > 0:
+                # The first frame may catch a window/sidebar/space transition mid-animation (traffic lights shifted
+                # off-screen, etc.) which makes the first coordinate click miss and falsely change the ROI.
+                # Wait briefly until two consecutive screenshots are stable (bounded).
+                t_stab = time.perf_counter()
+                deadline = t_stab + self.initial_stabilize_ms / 1000.0
+                prev_obs = obs
+                i = 0
+                while time.perf_counter() < deadline:
+                    await asyncio.sleep(0.12)
+                    i += 1
+                    nxt = await asyncio.to_thread(self._light_observe, "initial_stable", 0, f"initial_stable_{i}")
+                    try:
+                        diff = region_diff_ratio(prev_obs.screenshot, nxt.screenshot,
+                                                 analysis_width=self.analysis_width)
+                    except Exception:
+                        diff = 1.0
+                    same_app = (prev_obs.app_pid == nxt.app_pid and prev_obs.app_bundle == nxt.app_bundle and
+                                (prev_obs.window.window_id if prev_obs.window else 0) ==
+                                (nxt.window.window_id if nxt.window else 0))
+                    obs = nxt
+                    prev_obs = nxt
+                    if same_app and diff <= self.initial_stable_diff:
+                        break
+                waited = int((time.perf_counter() - t_stab) * 1000)
+                if i > 0:
+                    self._note(f"  [obs] 初始画面稳定等待 {waited}ms（diff={diff:.5f}，防止窗口/动画过渡中误点）")
+                    if self.trace is not None:
+                        self.trace.save_image("initial.png", obs.screenshot)
+                        self.trace.save_json("initial_obs.json", light_obs_summary(obs))
             t_plan = time.perf_counter()
             plan = await asyncio.to_thread(self.planner.plan, task, self._summary(obs))
             self.timings["plan_ms"] += int((time.perf_counter() - t_plan) * 1000)
